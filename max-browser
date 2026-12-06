@@ -47,6 +47,8 @@ detect_platform() {
     *) OS_TYPE="unknown" ;;
   esac
 
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+
   if [ "$OS_TYPE" = "linux" ]; then
     if [ -r /etc/os-release ]; then
       DISTRO_ID=$(sed -n 's/^ID=//p' /etc/os-release | head -n1 | tr -d '"')
@@ -85,13 +87,8 @@ detect_platform() {
 
 require_supported_platform() {
   case "$OS_TYPE" in
-    linux)
+    linux|macos)
       return 0
-      ;;
-    macos)
-      log "обнаружена система: $DISTRO_NAME"
-      log "macOS не поддерживает изоляцию через ip netns/iptables; используйте отдельную macOS-реализацию или VPN split tunneling"
-      return 1
       ;;
     *)
       log "неподдерживаемая система: $DISTRO_NAME (ожидается Linux или macOS)"
@@ -359,7 +356,8 @@ uenv() {
 # Эвристика движка по строке (exec/имя/path): сравниваем отдельные токены,
 # чтобы «operation» не считалось «opera» и т.п.
 browser_engine() {
-  local s="${1,,}" tok base
+  local s tok base
+  s="$(lower "$1")"
   for tok in $s; do
     base="${tok##*/}"
     base="${base%%.*}"
@@ -376,8 +374,10 @@ browser_engine() {
 # Считается ли .desktop-запись браузером (категория WebBrowser или известный движок).
 desktop_is_browser() {
   local name="$1" exec_line="$2" mime="$3" cats="$4" lower eng
-  lower="${name,,} ${exec_line,,}"
-  if [[ "${cats,,}" == *webbrowser* ]]; then return 0; fi
+  lower="$(lower "$name $exec_line")"
+  local cats_l
+  cats_l="$(lower "$cats")"
+  if [[ "$cats_l" == *webbrowser* ]]; then return 0; fi
   eng=$(browser_engine "$lower")
   [ "$eng" != generic ] && return 0
   return 1
@@ -388,7 +388,7 @@ detect_browsers() {
   BROWSER_EXECS=()
   BROWSER_ENGINES=()
   BROWSER_NATIVE=()
-  local -A seen=()
+  local seen_names='|'
   local dirs=(
     /usr/share/applications
     /usr/local/share/applications
@@ -409,11 +409,14 @@ detect_browsers() {
       [ -n "$exec_line" ] || continue
       grep -qiE '^NoDisplay=true' "$f" && continue
       # пропустить собственные лаунчеры
-      [[ "${exec_line,,}" == *chrome-max* || "${exec_line,,}" == *max-browser* ]] && continue
+      local exec_l
+      exec_l="$(lower "$exec_line")"
+      [[ "$exec_l" == *chrome-max* || "$exec_l" == *max-browser* ]] && continue
       desktop_is_browser "$name" "$exec_line" "$mime" "$cats" || continue
       exec_line=$(printf '%s' "$exec_line" | sed -E 's/ ?%[fFuUdDnNickvm]//g')
-      [ -n "${seen["${exec_line,,}"]:-}" ] && continue
-      seen["${exec_line,,}"]=1
+      exec_l="$(lower "$exec_line")"
+      case "$seen_names" in *"|$exec_l|"*) continue ;; esac
+      seen_names="${seen_names}${exec_l}|
       engine=$(browser_engine "$name $exec_line $f")
       first="${exec_line%% *}"
       native=1
@@ -434,10 +437,10 @@ detect_browsers() {
                    opera yandex-browser firefox firefox-esr librewolf waterfox icecat palemoon; do
     p=$(command -v "$candidate" 2>/dev/null || true)
     [ -n "$p" ] && [ -x "$p" ] || continue
-    name_lower="${candidate,,}"
+    name_lower="$(lower "$candidate")"
     dup=0
     for ex in "${BROWSER_EXECS[@]}"; do
-      exl="${ex,,}"
+      exl="$(lower "$ex")"
       exbase="${exl%% *}"; exbase="${exbase##*/}"
       if [ "$exbase" = "$name_lower" ] || [[ "$exl" == *"/${name_lower}" ]]; then
         dup=1; break
@@ -449,12 +452,40 @@ detect_browsers() {
     BROWSER_ENGINES+=("$(browser_engine "$candidate $p")")
     BROWSER_NATIVE+=("1")
   done
+
+  # macOS: типичные .app bundle.
+  if [ "$OS_TYPE" = "macos" ]; then
+    local app_name app_path
+    while IFS='|' read -r app_name app_path; do
+      [ -x "$app_path" ] || continue
+      dup=0
+      for ex in "${BROWSER_EXECS[@]}"; do
+        [ "$ex" = "$app_path" ] && { dup=1; break; }
+      done
+      [ "$dup" = 1 ] && continue
+      BROWSER_NAMES+=("$app_name")
+      BROWSER_EXECS+=("$app_path")
+      BROWSER_ENGINES+=("$(browser_engine "$app_name $app_path")")
+      BROWSER_NATIVE+=("1")
+    done <<'MACAPPS'
+Google Chrome|/Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+Microsoft Edge|/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge
+Brave Browser|/Applications/Brave Browser.app/Contents/MacOS/Brave Browser
+Chromium|/Applications/Chromium.app/Contents/MacOS/Chromium
+Vivaldi|/Applications/Vivaldi.app/Contents/MacOS/Vivaldi
+Opera|/Applications/Opera.app/Contents/MacOS/Opera
+Yandex|/Applications/Yandex.app/Contents/MacOS/Yandex
+Firefox|/Applications/Firefox.app/Contents/MacOS/firefox
+LibreWolf|/Applications/LibreWolf.app/Contents/MacOS/librewolf
+Waterfox|/Applications/Waterfox.app/Contents/MacOS/waterfox
+MACAPPS
+  fi
 }
 
 detect_gov_apps() {
   GOV_NAMES=()
   GOV_EXECS=()
-  local -A seen=()
+  local seen_names='|'
   local dirs=(
     /usr/share/applications
     "$HOME_/.local/share/applications"
@@ -470,23 +501,27 @@ detect_gov_apps() {
       [ -n "$name" ] || continue
       exec_line=$(sed -n 's/^Exec=//p' "$f" | head -n1)
       # не показывать собственные лаунчеры chrome-max
-      if [[ "${exec_line,,}" == *chrome-max* || "${exec_line,,}" == *max-browser* ]]; then
+      local exec_l
+      exec_l="$(lower "$exec_line")"
+      if [[ "$exec_l" == *chrome-max* || "$exec_l" == *max-browser* ]]; then
         continue
       fi
-      lower="${name,,}"
+      local lower_name
+      lower_name="$(lower "$name")"
       local matched=0 kw
       for kw in "${GOV_KEYWORDS[@]}"; do
-        if [[ "$lower" == *"$kw"* ]]; then matched=1; break; fi
+        if [[ "$lower_name" == *"$kw"* ]]; then matched=1; break; fi
       done
       if [ "$matched" = 0 ]; then
-        lower="${f,,}"
+        local lower_f
+        lower_f="$(lower "$f")"
         for kw in "${GOV_KEYWORDS[@]}"; do
-          if [[ "$lower" == *"$kw"* ]]; then matched=1; break; fi
+          if [[ "$lower_f" == *"$kw"* ]]; then matched=1; break; fi
         done
       fi
       [ "$matched" = 1 ] || continue
-      [ -n "${seen["$name"]:-}" ] && continue
-      seen["$name"]=1
+      case "$seen_names" in *"|$name|"*) continue ;; esac
+      seen_names="${seen_names}${name}|
       exec_line=$(printf '%s' "$exec_line" | sed -E 's/ ?%[fFuUdDnNickvm]//g')
       GOV_NAMES+=("$name")
       GOV_EXECS+=("$exec_line")
@@ -770,6 +805,194 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+# ---- macOS: best-effort обход VPN для доменов гос-сервисов -------------------
+MAC_STATE=/var/run/chrome-max-macos.state
+MAC_ROUTE_IPS=()
+GOV_DOMAINS=(max.ru web.max.ru gosuslugi.ru esia.gosuslugi.ru lk.gosuslugi.ru rustore.ru myoffice.ru myoffice.com sferum.ru)
+
+is_vpn_device_macos() {
+  case "$1" in
+    utun*|tun*|tap*|ppp*|ipsec*|gif*|stf*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+iface_kind_macos() {
+  local n="$1"
+  if is_vpn_device_macos "$n"; then echo "VPN/туннель — исключается"; return; fi
+  case "$n" in
+    lo*) echo "loopback — локальная петля"; return ;;
+    en*) echo "Ethernet/Wi-Fi — физический интерфейс"; return ;;
+    bridge*) echo "мост — не физический WAN"; return ;;
+    awdl*|llw*|ap*) echo "служебный Apple-интерфейс"; return ;;
+  esac
+  echo "сетевой интерфейс"
+}
+
+iface_ipv4_macos() {
+  ifconfig "$1" 2>/dev/null | awk '/inet / && $2 != "127.0.0.1" {print $2; exit}'
+}
+
+iface_gw_macos() {
+  local gw
+  gw=$(route -n get default -ifscope "$1" 2>/dev/null | awk '/gateway:/ {print $2; exit}')
+  if [ -n "$gw" ]; then
+    printf '%s' "$gw"
+    return 0
+  fi
+  netstat -rn -f inet 2>/dev/null | awk -v dev="$1" '$1=="default" && $4==dev {print $2; exit}'
+}
+
+detect_all_networks_macos() {
+  NET_IF=(); NET_DESC=(); NET_IP=(); NET_GW=(); NET_OK=()
+  local name ip gw kind state usable reason
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    kind=$(iface_kind_macos "$name")
+    ip=$(iface_ipv4_macos "$name")
+    gw=$(iface_gw_macos "$name")
+    state=$(ifconfig "$name" 2>/dev/null | awk -F'[<>]' '/flags=/{print $2; exit}')
+    usable=0 reason=""
+    if is_vpn_device_macos "$name"; then
+      reason="VPN/туннель — исключается"
+    elif [[ "$name" == lo* ]]; then
+      reason="loopback — не WAN"
+    elif [[ "$name" == bridge* || "$name" == awdl* || "$name" == llw* || "$name" == ap* ]]; then
+      reason="служебный/не WAN"
+    elif [ -z "$ip" ]; then
+      reason="нет IPv4-адреса"
+    elif [ -z "$gw" ]; then
+      reason="нет шлюза по умолчанию"
+    else
+      usable=1
+    fi
+    local gwtext="—"; [ -n "$gw" ] && gwtext="$gw"
+    local iptext="—"; [ -n "$ip" ] && iptext="$ip"
+    local statetext="—"; [ -n "$state" ] && statetext="$state"
+    local desc="${kind}; ${statetext}; IPv4 ${iptext}; gw ${gwtext}"
+    [ "$usable" = 0 ] && desc="${desc} [${reason:-недоступно}]"
+    NET_IF+=("$name")
+    NET_DESC+=("$desc")
+    NET_IP+=("$ip")
+    NET_GW+=("$gw")
+    NET_OK+=("$usable")
+  done < <(ifconfig -l 2>/dev/null | tr ' ' '\n' | sed '/^$/d')
+}
+
+select_wan_macos() {
+  detect_all_networks_macos
+  if [ -n "$WAN" ]; then
+    local i
+    for i in "${!NET_IF[@]}"; do
+      if [ "${NET_IF[$i]}" = "$WAN" ] && [ "${NET_OK[$i]}" = 1 ]; then
+        WAN_SRC="${NET_IP[$i]}"; WAN_GW="${NET_GW[$i]}"; return 0
+      fi
+    done
+    log "интерфейс $WAN не найден/недоступен для bypass"
+    return 1
+  fi
+  local i
+  for i in "${!NET_IF[@]}"; do
+    if [ "${NET_OK[$i]}" = 1 ]; then
+      WAN="${NET_IF[$i]}"; WAN_SRC="${NET_IP[$i]}"; WAN_GW="${NET_GW[$i]}"; return 0
+    fi
+  done
+  log "не найден физический WAN-интерфейс на macOS"
+  return 1
+}
+
+choose_wan_macos() {
+  if [ -n "$WAN" ]; then
+    log "сеть (из WAN): $WAN"
+    return 0
+  fi
+  detect_all_networks_macos
+  if [ "$TUI" != 1 ]; then
+    return 0
+  fi
+  local i ans n
+  printf '[chrome-max] выбор сети (физический WAN), через который ходить мимо VPN (macOS):\n' >&2
+  printf '   0) автодетект — первый подходящий физический интерфейс\n' >&2
+  for i in "${!NET_IF[@]}"; do
+    printf '  %2d) %-10s %s\n' "$((i + 1))" "${NET_IF[$i]}" "${NET_DESC[$i]}" >&2
+  done
+  printf 'Выбор [0]: ' >&2
+  read -r ans || ans=""
+  ans="${ans:-0}"
+  case "$ans" in *[!0-9]*) ans=0 ;; esac
+  if [ "$ans" -eq 0 ]; then
+    log "сеть: автодетект"
+    return 0
+  fi
+  n=$((ans - 1))
+  if [ "$n" -lt 0 ] || [ "$n" -ge "${#NET_IF[@]}" ]; then
+    log "нет такого интерфейса, беру автодетект"
+    return 0
+  fi
+  if [ "${NET_OK[$n]}" != 1 ]; then
+    log "интерфейс ${NET_IF[$n]} недоступен для bypass; беру автодетект"
+    return 0
+  fi
+  WAN="${NET_IF[$n]}"
+  log "сеть: $WAN"
+  return 0
+}
+
+resolve_ipv4s() {
+  local host="$1"
+  dscacheutil -q host -a name "$host" 2>/dev/null | awk '/ip_address:/ {print $2}' | grep -E '^[0-9]+\.' || true
+}
+
+setup_macos() {
+  select_wan_macos
+  [ -n "$WAN" ] && [ -n "$WAN_GW" ] || { log "не найден WAN/шлюз для macOS bypass"; return 1; }
+  mkdir -p "$(dirname "$MAC_STATE")"
+  : > "$MAC_STATE"
+  local d ip
+  MAC_ROUTE_IPS=()
+  for d in "${GOV_DOMAINS[@]}"; do
+    while IFS= read -r ip; do
+      [ -n "$ip" ] || continue
+      if route -n add -host "$ip" "$WAN_GW" >/dev/null 2>&1; then
+        printf '%s\n' "$ip" >> "$MAC_STATE"
+        MAC_ROUTE_IPS+=("$ip")
+        log "route: $d ($ip) -> $WAN_GW ($WAN)"
+      elif route -n change -host "$ip" "$WAN_GW" >/dev/null 2>&1; then
+        printf '%s\n' "$ip" >> "$MAC_STATE"
+        MAC_ROUTE_IPS+=("$ip")
+        log "route(update): $d ($ip) -> $WAN_GW ($WAN)"
+      fi
+    done < <(resolve_ipv4s "$d")
+  done
+  if [ "${#MAC_ROUTE_IPS[@]}" -eq 0 ]; then
+    log "не удалось добавить host-routes для гос-доменов (DNS/маршрут недоступен)"
+  else
+    log "добавлено маршрутов мимо VPN: ${#MAC_ROUTE_IPS[@]} (через $WAN/$WAN_GW)"
+  fi
+}
+
+teardown_macos() {
+  local ip
+  if [ -f "$MAC_STATE" ]; then
+    while IFS= read -r ip; do
+      [ -n "$ip" ] || continue
+      route -n delete -host "$ip" >/dev/null 2>&1 || true
+    done < "$MAC_STATE"
+    rm -f "$MAC_STATE"
+  fi
+  if [ "$EPHEMERAL" = 1 ] && [ -n "${PROFILE:-}" ] && [ -d "$PROFILE" ]; then
+    rm -rf "$PROFILE"
+  fi
+  log "macOS bypass-окружение очищено"
+}
+
+cleanup_macos() {
+  local rc=$?
+  trap - EXIT INT TERM
+  teardown_macos
+  exit "$rc"
+}
+
 # ---- --list: показать найденное и выйти --------------------------------------
 if [ "$LIST_ONLY" = 1 ]; then
   detect_platform
@@ -782,7 +1005,12 @@ if [ "$LIST_ONLY" = 1 ]; then
       printf '  - %-10s %s\n' "${NET_IF[$i]}" "${NET_DESC[$i]}"
     done
   elif [ "$OS_TYPE" = "macos" ]; then
-    printf 'Сеть: macOS использует другой сетевой стек (не Linux netns/iptables); режим обхода VPN здесь не реализован.\n'
+    detect_all_networks_macos
+    printf 'Сетевые интерфейсы:\n'
+    for i in "${!NET_IF[@]}"; do
+      printf '  - %-10s %s\n' "${NET_IF[$i]}" "${NET_DESC[$i]}"
+    done
+    printf 'Режим macOS: bypass через host-routes для гос-доменов (без Linux netns).\n'
   else
     printf 'Сеть: неподдерживаемая платформа для сетевой изоляции.\n'
   fi
@@ -810,11 +1038,74 @@ fi
 detect_platform
 require_supported_platform || exit 1
 log "система: $DISTRO_NAME ($DISTRO_ID)"
-require_linux_tools || exit 1
+
+if [ "$OS_TYPE" = "linux" ]; then
+  require_linux_tools || exit 1
+fi
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "запускать через sudo: sudo $0" >&2
   exit 1
+fi
+
+if [ "$OS_TYPE" = "macos" ]; then
+  if [ "$KILL" = 1 ]; then
+    teardown_macos
+    log "macOS bypass очищен"
+    exit 0
+  fi
+
+  trap cleanup_macos EXIT INT TERM
+  choose_wan_macos
+  setup_macos
+
+  if [ "$EPHEMERAL" = 1 ]; then
+    PROFILE="$(mktemp -d /tmp/chrome-max.XXXXXXXX)"
+    chown "$NAME" "$PROFILE"
+  else
+    PROFILE="$PROFILE_BASE"
+  fi
+
+  choose_browser || true
+  choose_apps
+
+  have_url=0
+  for a in "${URLS[@]}" "${CHROME_ARGS[@]}"; do
+    case "$a" in http://*|https://*) have_url=1 ;; esac
+  done
+  if [ "$have_url" -eq 0 ] && [ -n "$TAB_PATTERN" ]; then
+    found="$(find_tab_url "$TAB_PATTERN")"
+    if [ -n "$found" ]; then
+      URLS+=("$found")
+      log "найдена вкладка: $found"
+    else
+      URLS+=("https://web.max.ru/")
+      log "вкладка не найдена, открываю https://web.max.ru/"
+    fi
+  fi
+
+  # Запуск выбранных гос-приложений обычным способом (сеть для их доменов уже направлена через WAN).
+  for i in "${LAUNCH_IDX[@]}"; do
+    exec_line="${GOV_EXECS[$i]}"
+    [ -n "$exec_line" ] || continue
+    log "запуск (macOS): ${GOV_NAMES[$i]}"
+    sudo -u "$NAME" bash -c "$exec_line" >/dev/null 2>&1 &
+    APP_PIDS+=("$!")
+  done
+
+  launched_browser=0
+  if [ -n "$CHOSEN_EXEC" ]; then
+    LOG_CMD="$(build_launch_cmd)"
+    log "запуск браузера (macOS, bypass через host-routes): $LOG_CMD"
+    sudo -u "$NAME" bash -c "$LOG_CMD"
+    launched_browser=1
+  fi
+
+  if [ "$launched_browser" = 0 ] && [ "${#APP_PIDS[@]}" -gt 0 ]; then
+    log "браузер не выбран, жду закрытия запущенных приложений"
+    wait "${APP_PIDS[@]}" 2>/dev/null || true
+  fi
+  exit 0
 fi
 
 if [ "$KILL" = 1 ]; then

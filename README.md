@@ -15,7 +15,10 @@
 
 ## Linux: `max-browser`
 
-При запуске скрипт определяет ОС (`uname -s`) и Linux-дистрибутив (`/etc/os-release`, fallback: `lsb_release`/`/etc/debian_version`/`/etc/redhat-release`) и печатает это в лог/`--list`. Для `--list` на macOS он показывает информацию о системе и браузерах, но не пытается использовать Linux netns/iptables. Для реального bypass-запуска поддерживается только Linux (netns/iptables); на macOS скрипт завершится с пояснением, т.к. там другой сетевой стек.
+При запуске скрипт определяет ОС (`uname -s`) и Linux-дистрибутив (`/etc/os-release`, fallback: `lsb_release`/`/etc/debian_version`/`/etc/redhat-release`) и печатает это в лог/`--list`. 
+
+- **Linux**: полная изоляция через `netns` + policy routing + `iptables` (как ниже).
+- **macOS**: best-effort обход VPN для гос-доменов через host-routes (`route add -host ... <gateway>` на физическом интерфейсе) + запуск браузера с отдельным профилем; при выходе маршруты удаляются. Это не полный per-app netns-аналог (в macOS другой сетевой стек), но даёт отдельный путь для целевых доменов.
 
 ### Как это работает
 
