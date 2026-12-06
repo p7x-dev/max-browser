@@ -82,27 +82,70 @@ function Test-Keyword {
     return $false
 }
 
+function Get-BrowserEngine {
+    param([string]$Name, [string]$Path)
+    $s = ("$Name $Path").ToLower()
+    if ($s -match 'firefox|librewolf|waterfox|icecat|palemoon|seamonkey|basilisk') { return 'firefox' }
+    if ($s -match 'chrome|chromium|brave|vivaldi|opera|edge|yandex|thorium|iridium') { return 'chromium' }
+    return 'generic'
+}
+
 function Find-Browsers {
     $candidates = @(
-        @{ Name = 'Google Chrome'; Paths = @("$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe", "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe") },
-        @{ Name = 'Microsoft Edge'; Paths = @("$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe", "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:LOCALAPPDATA\Microsoft\Edge\Application\msedge.exe") },
-        @{ Name = 'Brave'; Paths = @("$env:ProgramFiles\BraveSoftware\Brave-Browser\Application\brave.exe", "$env:LOCALAPPDATA\BraveSoftware\Brave-Browser\Application\brave.exe") },
-        @{ Name = 'Chromium'; Paths = @("$env:ProgramFiles\Chromium\Application\chrome.exe", "$env:LOCALAPPDATA\Chromium\Application\chrome.exe") },
-        @{ Name = 'Vivaldi'; Paths = @("$env:ProgramFiles\Vivaldi\Application\vivaldi.exe", "$env:LOCALAPPDATA\Vivaldi\Application\vivaldi.exe") }
+        @{ Name = 'Google Chrome'; Engine = 'chromium'; Paths = @("$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe", "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe") },
+        @{ Name = 'Microsoft Edge'; Engine = 'chromium'; Paths = @("$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe", "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:LOCALAPPDATA\Microsoft\Edge\Application\msedge.exe") },
+        @{ Name = 'Brave'; Engine = 'chromium'; Paths = @("$env:ProgramFiles\BraveSoftware\Brave-Browser\Application\brave.exe", "$env:LOCALAPPDATA\BraveSoftware\Brave-Browser\Application\brave.exe") },
+        @{ Name = 'Chromium'; Engine = 'chromium'; Paths = @("$env:ProgramFiles\Chromium\Application\chrome.exe", "$env:LOCALAPPDATA\Chromium\Application\chrome.exe") },
+        @{ Name = 'Vivaldi'; Engine = 'chromium'; Paths = @("$env:ProgramFiles\Vivaldi\Application\vivaldi.exe", "$env:LOCALAPPDATA\Vivaldi\Application\vivaldi.exe") },
+        @{ Name = 'Opera'; Engine = 'chromium'; Paths = @("$env:ProgramFiles\Opera\opera.exe", "$env:LOCALAPPDATA\Programs\Opera\opera.exe") },
+        @{ Name = 'Yandex'; Engine = 'chromium'; Paths = @("$env:ProgramFiles\Yandex\YandexBrowser\Application\browser.exe", "$env:LOCALAPPDATA\Yandex\YandexBrowser\Application\browser.exe") },
+        @{ Name = 'Mozilla Firefox'; Engine = 'firefox'; Paths = @("$env:ProgramFiles\Mozilla Firefox\firefox.exe", "${env:ProgramFiles(x86)}\Mozilla Firefox\firefox.exe") },
+        @{ Name = 'Firefox ESR'; Engine = 'firefox'; Paths = @("$env:ProgramFiles\Mozilla Firefox ESR\firefox.exe", "${env:ProgramFiles(x86)}\Mozilla Firefox ESR\firefox.exe") },
+        @{ Name = 'LibreWolf'; Engine = 'firefox'; Paths = @("$env:ProgramFiles\LibreWolf\librewolf.exe", "$env:LOCALAPPDATA\Programs\LibreWolf\librewolf.exe") },
+        @{ Name = 'Waterfox'; Engine = 'firefox'; Paths = @("$env:ProgramFiles\Waterfox\waterfox.exe", "$env:LOCALAPPDATA\Programs\Waterfox\waterfox.exe") }
     )
     $result = @()
+    $seen = @{}
     foreach ($candidate in $candidates) {
         foreach ($path in $candidate.Paths) {
             if ($path -and (Test-Path -LiteralPath $path -PathType Leaf)) {
-                $result += [pscustomobject]@{ Name = $candidate.Name; Path = $path }
+                $key = $path.ToLower()
+                if (-not $seen.ContainsKey($key)) {
+                    $seen[$key] = $true
+                    $result += [pscustomobject]@{ Name = $candidate.Name; Path = $path; Engine = $candidate.Engine }
+                }
                 break
             }
         }
     }
+
+    $exeNames = @('chrome.exe', 'msedge.exe', 'brave.exe', 'vivaldi.exe', 'opera.exe', 'firefox.exe', 'librewolf.exe', 'waterfox.exe', 'browser.exe', 'chromium.exe')
+    $regRoots = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths',
+        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths'
+    )
+    foreach ($root in $regRoots) {
+        foreach ($exe in $exeNames) {
+            $entry = Get-ItemProperty -Path (Join-Path $root $exe) -ErrorAction SilentlyContinue
+            if (-not $entry) { continue }
+            $p = $entry.'(default)'
+            if (-not ($p -and (Test-Path -LiteralPath $p -PathType Leaf))) { continue }
+            $key = $p.ToLower()
+            if ($seen.ContainsKey($key)) { continue }
+            $seen[$key] = $true
+            $nm = [System.IO.Path]::GetFileNameWithoutExtension($p)
+            $result += [pscustomobject]@{ Name = $nm; Path = $p; Engine = (Get-BrowserEngine -Name $nm -Path $p) }
+        }
+    }
+
     if ($result.Count -eq 0) {
-        foreach ($name in @('chrome.exe', 'msedge.exe', 'brave.exe', 'vivaldi.exe', 'chromium.exe')) {
-            $found = Get-Command $name -ErrorAction SilentlyContinue
-            if ($found) { $result += [pscustomobject]@{ Name = $name; Path = $found.Source }; break }
+        foreach ($exe in $exeNames) {
+            $found = Get-Command $exe -ErrorAction SilentlyContinue
+            if ($found) {
+                $result += [pscustomobject]@{ Name = $exe; Path = $found.Source; Engine = (Get-BrowserEngine -Name $exe -Path $found.Source) }
+                break
+            }
         }
     }
     return $result
@@ -220,7 +263,7 @@ function Select-Browser {
     if ($Browsers.Count -eq 1) { return $Browsers[0] }
     Write-Host 'Доступные браузеры:'
     for ($i = 0; $i -lt $Browsers.Count; $i++) {
-        Write-Host ("  {0,2}) {1}  ({2})" -f ($i + 1), $Browsers[$i].Name, $Browsers[$i].Path)
+        Write-Host ("  {0,2}) {1} [{2}]  ({3})" -f ($i + 1), $Browsers[$i].Name, $Browsers[$i].Engine, $Browsers[$i].Path)
     }
     $ans = Read-Host "Выбор [1]"
     if (-not $ans) { return $Browsers[0] }
@@ -356,7 +399,7 @@ if ($List) {
     }
     if ($browsers.Count -gt 0) {
         Write-Host 'Браузеры:'
-        $browsers | ForEach-Object { Write-Host ("  - {0} ({1})" -f $_.Name, $_.Path) }
+        $browsers | ForEach-Object { Write-Host ("  - {0} [{1}] ({2})" -f $_.Name, $_.Engine, $_.Path) }
     } else {
         Write-Host 'Браузеры: не найдены'
     }
@@ -370,7 +413,7 @@ if ($List) {
 }
 
 if ($browsers.Count -eq 0) {
-    throw 'Chrome, Edge, Brave, Chromium или Vivaldi не найдены.'
+    throw 'Браузеры (Chrome/Edge/Brave/Chromium/Vivaldi/Opera/Yandex/Firefox/LibreWolf/Waterfox) не найдены.'
 }
 
 if ($NoTui) {
@@ -403,7 +446,7 @@ if ($NoTui) {
     $chosenNetwork = Select-Network -Networks $networks
 }
 
-Write-Host "Браузер: $($chosenBrowser.Name)"
+Write-Host "Браузер: $($chosenBrowser.Name) [$($chosenBrowser.Engine)]"
 if ($chosenNetwork) {
     Write-Host "Сеть: $($chosenNetwork.Name) — $($chosenNetwork.Description)"
 } else {
@@ -442,5 +485,9 @@ if (-not $NoIsolate -and $selectedApps.Count -gt 0) {
     }
 }
 
-$argLine = "--user-data-dir=`"$Profile`" --new-window `"$Url`""
+switch ($chosenBrowser.Engine) {
+    'firefox'  { $argLine = "-profile `"$Profile`" -new-window `"$Url`"" }
+    'chromium' { $argLine = "--user-data-dir=`"$Profile`" --new-window `"$Url`"" }
+    default    { $argLine = "`"$Url`"" }
+}
 Start-Process -FilePath $chosenBrowser.Path -ArgumentList $argLine

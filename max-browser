@@ -45,8 +45,13 @@ WAN_LIST_GW=()
 
 # Найденные браузеры и приложения заполняются функциями detect_*.
 BROWSER_NAMES=()
-BROWSER_PATHS=()
-BROWSER_CHOICE=""
+BROWSER_EXECS=()
+BROWSER_ENGINES=()
+BROWSER_NATIVE=()
+CHOSEN_EXEC=""
+CHOSEN_ENGINE=""
+CHOSEN_NATIVE=0
+CHOSEN_NAME=""
 GOV_NAMES=()
 GOV_EXECS=()
 LAUNCH_IDX=()
@@ -252,16 +257,98 @@ uenv() {
     | sed -n "s/^$1=//p" | head -n1 || true
 }
 
+# Эвристика движка по строке (exec/имя/path): сравниваем отдельные токены,
+# чтобы «operation» не считалось «opera» и т.п.
+browser_engine() {
+  local s="${1,,}" tok base
+  for tok in $s; do
+    base="${tok##*/}"
+    base="${base%%.*}"
+    case "$base" in
+      firefox|firefox-esr|librewolf|waterfox|icecat|iceweasel|palemoon|seamonkey|basilisk)
+        echo firefox; return ;;
+      google-chrome-stable|google-chrome|chrome|chromium|chromium-browser|brave|brave-browser|vivaldi|opera|microsoft-edge-stable|microsoft-edge|edge|yandex-browser|thorium|iridium|slimjet|epic)
+        echo chromium; return ;;
+    esac
+  done
+  echo generic
+}
+
+# Считается ли .desktop-запись браузером (категория WebBrowser или известный движок).
+desktop_is_browser() {
+  local name="$1" exec_line="$2" mime="$3" cats="$4" lower eng
+  lower="${name,,} ${exec_line,,}"
+  if [[ "${cats,,}" == *webbrowser* ]]; then return 0; fi
+  eng=$(browser_engine "$lower")
+  [ "$eng" != generic ] && return 0
+  return 1
+}
+
 detect_browsers() {
   BROWSER_NAMES=()
-  BROWSER_PATHS=()
-  local candidate p
+  BROWSER_EXECS=()
+  BROWSER_ENGINES=()
+  BROWSER_NATIVE=()
+  local -A seen=()
+  local dirs=(
+    /usr/share/applications
+    /usr/local/share/applications
+    "$HOME_/.local/share/applications"
+    /var/lib/flatpak/exports/share/applications
+    "$HOME_/.local/share/flatpak/exports/share/applications"
+    /var/lib/snapd/desktop/applications
+  )
+  local d f name exec_line mime cats engine native first
+  for d in "${dirs[@]}"; do
+    [ -d "$d" ] || continue
+    while IFS= read -r -d '' f; do
+      name=$(sed -n 's/^Name=//p' "$f" | head -n1)
+      exec_line=$(sed -n 's/^Exec=//p' "$f" | head -n1)
+      mime=$(sed -n 's/^MimeType=//p' "$f" | head -n1)
+      cats=$(sed -n 's/^Categories=//p' "$f" | head -n1)
+      [ -n "$name" ] || continue
+      [ -n "$exec_line" ] || continue
+      grep -qiE '^NoDisplay=true' "$f" && continue
+      # пропустить собственные лаунчеры
+      [[ "${exec_line,,}" == *chrome-max* || "${exec_line,,}" == *max-browser* ]] && continue
+      desktop_is_browser "$name" "$exec_line" "$mime" "$cats" || continue
+      exec_line=$(printf '%s' "$exec_line" | sed -E 's/ ?%[fFuUdDnNickvm]//g')
+      [ -n "${seen["${exec_line,,}"]:-}" ] && continue
+      seen["${exec_line,,}"]=1
+      engine=$(browser_engine "$name $exec_line $f")
+      first="${exec_line%% *}"
+      native=1
+      case "${first##*/}" in
+        flatpak|snap) native=0 ;;
+      esac
+      BROWSER_NAMES+=("$name")
+      BROWSER_EXECS+=("$exec_line")
+      BROWSER_ENGINES+=("$engine")
+      BROWSER_NATIVE+=("$native")
+    done < <(find "$d" -maxdepth 2 -type f -name '*.desktop' -print0 2>/dev/null)
+  done
+
+  # Фолбэк: известные браузеры из PATH, если .desktop нет или пропущены.
+  local candidate p name_lower ex exl exbase dup
   for candidate in google-chrome-stable google-chrome chromium chromium-browser \
-                   microsoft-edge-stable microsoft-edge brave-browser brave vivaldi-stable opera; do
+                   microsoft-edge-stable microsoft-edge brave-browser brave vivaldi-stable \
+                   opera yandex-browser firefox firefox-esr librewolf waterfox icecat palemoon; do
     p=$(command -v "$candidate" 2>/dev/null || true)
     [ -n "$p" ] && [ -x "$p" ] || continue
+    name_lower="${candidate,,}"
+    dup=0
+    for ex in "${BROWSER_EXECS[@]}"; do
+      exl="${ex,,}"
+      exbase="${exl%% *}"; exbase="${exbase##*/}"
+      if [ "$exbase" = "$name_lower" ] || [[ "$exl" == *"/${name_lower}" ]]; then
+        dup=1; break
+      fi
+    done
+    [ "$dup" = 1 ] && continue
     BROWSER_NAMES+=("$candidate")
-    BROWSER_PATHS+=("$p")
+    BROWSER_EXECS+=("$p")
+    BROWSER_ENGINES+=("$(browser_engine "$candidate $p")")
+    BROWSER_NATIVE+=("1")
   done
 }
 
@@ -309,39 +396,70 @@ detect_gov_apps() {
 }
 
 choose_browser() {
+  CHOSEN_EXEC=""
+  CHOSEN_ENGINE=""
+  CHOSEN_NATIVE=0
+  CHOSEN_NAME=""
   if [ -n "$CHROME" ] && [ -x "$CHROME" ]; then
-    BROWSER_CHOICE="$CHROME"
-    log "браузер (из CHROME): $CHROME"
+    CHOSEN_EXEC="$CHROME"
+    CHOSEN_ENGINE="$(browser_engine "$CHROME")"
+    CHOSEN_NATIVE=1
+    CHOSEN_NAME="$(basename "$CHROME")"
+    log "браузер (из CHROME): $CHROME [$CHOSEN_ENGINE]"
     return 0
   fi
   detect_browsers
-  if [ "${#BROWSER_PATHS[@]}" -eq 0 ]; then
-    log "не найден поддерживаемый браузер (Chrome/Chromium/Edge/Brave/Vivaldi/Opera)"
+  if [ "${#BROWSER_EXECS[@]}" -eq 0 ]; then
+    log "не найден ни один браузер (Chrome/Chromium/Edge/Brave/Vivaldi/Opera/Firefox/…)"
     return 1
   fi
-  if [ "$TUI" = 1 ] && [ "${#BROWSER_PATHS[@]}" -gt 1 ]; then
+  local idx=0
+  if [ "$TUI" = 1 ] && [ "${#BROWSER_EXECS[@]}" -gt 1 ]; then
     local i ans
     printf '[chrome-max] выберите браузер:\n' >&2
-    for i in "${!BROWSER_PATHS[@]}"; do
-      printf '  %2d) %s  (%s)\n' "$((i + 1))" "${BROWSER_NAMES[$i]}" "${BROWSER_PATHS[$i]}" >&2
+    for i in "${!BROWSER_EXECS[@]}"; do
+      printf '  %2d) %s  [%s]  (%s)\n' "$((i + 1))" "${BROWSER_NAMES[$i]}" "${BROWSER_ENGINES[$i]}" "${BROWSER_EXECS[$i]}" >&2
     done
-    printf '  %2d) без браузера (только приложения)\n' "$(( ${#BROWSER_PATHS[@]} + 1 ))" >&2
+    printf '  %2d) без браузера (только приложения)\n' "$(( ${#BROWSER_EXECS[@]} + 1 ))" >&2
     printf 'Выбор [1]: ' >&2
     read -r ans || ans=""
     ans="${ans:-1}"
-    case "$ans" in
-      *[!0-9]*) ans=1 ;;
-    esac
-    if [ "$ans" -ge 1 ] && [ "$ans" -le "${#BROWSER_PATHS[@]}" ]; then
-      BROWSER_CHOICE="${BROWSER_PATHS[$((ans - 1))]}"
+    case "$ans" in *[!0-9]*) ans=1 ;; esac
+    if [ "$ans" -ge 1 ] && [ "$ans" -le "${#BROWSER_EXECS[@]}" ]; then
+      idx=$((ans - 1))
     else
-      BROWSER_CHOICE=""
+      CHOSEN_EXEC=""
+      log "браузер не выбран"
+      return 0
     fi
-  else
-    BROWSER_CHOICE="${BROWSER_PATHS[0]}"
   fi
-  [ -n "$BROWSER_CHOICE" ] && log "браузер: $BROWSER_CHOICE"
+  CHOSEN_EXEC="${BROWSER_EXECS[$idx]}"
+  CHOSEN_ENGINE="${BROWSER_ENGINES[$idx]}"
+  CHOSEN_NATIVE="${BROWSER_NATIVE[$idx]}"
+  CHOSEN_NAME="${BROWSER_NAMES[$idx]}"
+  log "браузер: $CHOSEN_NAME [$CHOSEN_ENGINE] ($CHOSEN_EXEC)"
   return 0
+}
+
+# Собирает команду запуска браузера с профилем под нужный движок.
+build_launch_cmd() {
+  local cmd="$CHOSEN_EXEC"
+  if [ "$CHOSEN_NATIVE" = 1 ]; then
+    case "$CHOSEN_ENGINE" in
+      firefox)
+        mkdir -p "$PROFILE"
+        cmd="$cmd -profile \"$PROFILE\" -no-remote"
+        ;;
+      chromium)
+        cmd="$cmd --user-data-dir=\"$PROFILE\" --class=chrome-max --disable-background-mode"
+        ;;
+    esac
+  fi
+  local a
+  for a in "${URLS[@]}" "${CHROME_ARGS[@]}"; do
+    cmd="$cmd $(printf '%q' "$a")"
+  done
+  printf '%s' "$cmd"
 }
 
 choose_apps() {
@@ -561,10 +679,10 @@ if [ "$LIST_ONLY" = 1 ]; then
     printf '  - %-10s %s\n' "${NET_IF[$i]}" "${NET_DESC[$i]}"
   done
   detect_browsers
-  if [ "${#BROWSER_PATHS[@]}" -gt 0 ]; then
+  if [ "${#BROWSER_EXECS[@]}" -gt 0 ]; then
     printf 'Браузеры:\n'
-    for i in "${!BROWSER_PATHS[@]}"; do
-      printf '  - %s (%s)\n' "${BROWSER_NAMES[$i]}" "${BROWSER_PATHS[$i]}"
+    for i in "${!BROWSER_EXECS[@]}"; do
+      printf '  - %s [%s] (%s)\n' "${BROWSER_NAMES[$i]}" "${BROWSER_ENGINES[$i]}" "${BROWSER_EXECS[$i]}"
     done
   else
     printf 'Браузеры: не найдены\n'
@@ -660,8 +778,9 @@ if [ "$have_url" -eq 0 ] && [ -n "$TAB_PATTERN" ]; then
 fi
 
 launched_browser=0
-if [ -n "$BROWSER_CHOICE" ]; then
-  log "запуск браузера в $NS (RAM: max 1G, swap 0)"
+if [ -n "$CHOSEN_EXEC" ]; then
+  LOG_CMD="$(build_launch_cmd)"
+  log "запуск браузера в $NS (RAM: max 1G, swap 0): $LOG_CMD"
   ip netns exec "$NS" systemd-run --scope --quiet --collect \
     --unit="chrome-max-$$" \
     -p MemoryMax=1G -p MemorySwapMax=0 \
@@ -669,8 +788,7 @@ if [ -n "$BROWSER_CHOICE" ]; then
     HOME="$HOME_" USER="$NAME" LOGNAME="$NAME" \
     XDG_RUNTIME_DIR="/run/user/$UID_" XDG_SESSION_TYPE="$(uenv XDG_SESSION_TYPE)" \
     DBUS_SESSION_BUS_ADDRESS="$DB" WAYLAND_DISPLAY="$WD" DISPLAY="$XD" \
-    "$BROWSER_CHOICE" --user-data-dir="$PROFILE" --class=chrome-max \
-    --disable-background-mode "${URLS[@]}" "${CHROME_ARGS[@]}"
+    bash -c "$LOG_CMD"
   launched_browser=1
 fi
 

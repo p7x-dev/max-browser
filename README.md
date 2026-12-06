@@ -9,7 +9,7 @@
 | `max-browser` | Linux (bash) | Полная: отдельный `netns`, policy-routing, firewall |
 | `max-browser.ps1` | Windows (PowerShell) | Firewall per-app (блок на VPN-адаптерах) + host-routes к гос-доменам |
 
-Оба скрипта находят установленные гос-приложения РФ (MAX, Госуслуги, RuStore, МойОфис, Сферум и т.п.) и через базовый TUI дают выбрать браузер и приложения, которые нужно гонять мимо VPN.
+Оба скрипта находят установленные гос-приложения РФ (MAX, Госуслуги, RuStore, МойОфис, Сферум и т.п.) и через базовый TUI дают выбрать браузер и приложения, которые нужно гонять мимо VPN. Браузеры определяются автоматически по `.desktop`/реестру/PATH; поддерживаются Chromium-семейство и Firefox-семейство.
 
 ---
 
@@ -30,7 +30,7 @@
 - `iproute2`, `iptables`, `systemd`, `runuser`
 - `curl` (опционально, для поиска вкладок через DevTools)
 - `sqlite3` (опционально, для поиска по истории браузера)
-- Установленный браузер: Chrome, Chromium, Edge, Brave, Vivaldi или Opera
+- Установленный браузер: Chrome, Chromium, Edge, Brave, Vivaldi, Opera, Yandex, Firefox, LibreWolf, Waterfox и др.
 
 ### Использование
 
@@ -62,6 +62,8 @@ sudo ./max-browser -- --incognito
 ```
 
 Без флагов в интерактивном терминале показывается меню: выбор сети (физического WAN), выбор браузера и выбор гос-приложений РФ для запуска внутри `netns`. В списке сетей перечислены **все** интерфейсы с пояснением: тип (Wi-Fi/Ethernet/VPN/виртуальный), состояние, IPv4 и шлюз; недоступные для bypass помечены причиной (VPN, нет IPv4, нет default-маршрута). Первый пункт — автодетект.
+
+Браузеры ищутся по всем `.desktop` (системным, пользовательским, Flatpak и Snap) и через PATH; в меню показывается движок (`chromium`/`firefox`/`generic`). Профиль передаётся по-разному: Chromium-браузерам — `--user-data-dir`, Firefox-браузерам — `-profile`; для Flatpak/Snap профиль-флаги не добавляются. Если браузер один, меню браузеров пропускается.
 
 ### Переменные окружения
 
@@ -127,7 +129,7 @@ sudo ./max-browser -- --incognito
 .\max-browser.ps1 -Remove
 ```
 
-Порядок поиска браузера: Chrome → Edge → Brave → Chromium → Vivaldi.
+Порядок поиска браузера: известные пути → реестр `App Paths` → `PATH`. Кандидаты: Chrome, Edge, Brave, Chromium, Vivaldi, Opera, Yandex, Firefox, Firefox ESR, LibreWolf, Waterfox. Профиль передаётся по движку: `--user-data-dir` для Chromium-семейства, `-profile` для Firefox-семейства.
 
 | Параметр | Описание |
 |----------|----------|
