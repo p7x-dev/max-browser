@@ -1,47 +1,446 @@
+﻿#Requires -Version 5.1
+<#
+.SYNOPSIS
+  Запуск браузера в отдельном профиле + изоляция гос-приложений РФ от VPN.
+
+.DESCRIPTION
+  В Linux нет прямого аналога netns на Windows. Здесь изоляция реализована
+  встроенными средствами:
+    * Windows Firewall — правила для конкретного exe: блок исходящего трафика
+      на VPN-адаптерах (WireGuard/OpenVPN/TAP/Amnezia/Tailscale/ZeroTier и т.п.);
+    * host-routes — /32 маршруты к доменам гос-сервисов через физический
+      адаптер с метрикой 1, чтобы они шли мимо туннеля.
+
+  Скрипт показывает базовый TUI: выбор браузера и выбор приложений, которые
+  нужно гонять мимо VPN. Требуются права администратора для изоляции.
+
+.PARAMETER Url
+  Адрес, который открыть (по умолчанию https://web.max.ru/).
+
+.PARAMETER Profile
+  Каталог профиля браузера. По умолчанию %LOCALAPPDATA%\Chrome-Max\Profile.
+
+.PARAMETER Ephemeral
+  Временный профиль во %TEMP%, удаляется после запуска (профиль не сохраняется).
+
+.PARAMETER NoTui
+  Не задавать вопросы: взять первый найденный браузер и приложения из -Apps.
+
+.PARAMETER Apps
+  Имена приложений для изоляции без TUI (подстрочное совпадение).
+
+.PARAMETER Network
+  Имя сетевого адаптера для bypass без TUI (подстрочное совпадение).
+  По умолчанию — автодетект физического адаптера.
+
+.PARAMETER NoIsolate
+  Только запустить браузер, не трогать firewall и маршруты.
+
+.PARAMETER List
+  Показать найденные браузеры и гос-приложения и выйти.
+
+.PARAMETER Remove
+  Удалить ранее созданные правила firewall и маршруты и выйти.
+#>
 param(
     [string]$Url = 'https://web.max.ru/',
     [string]$Profile = "$env:LOCALAPPDATA\Chrome-Max\Profile",
-    [switch]$Ephemeral
+    [switch]$Ephemeral,
+    [switch]$NoTui,
+    [string[]]$Apps = @(),
+    [string]$Network = '',
+    [switch]$NoIsolate,
+    [switch]$List,
+    [switch]$Remove
 )
 
 $ErrorActionPreference = 'Stop'
 
-$candidates = @(
-    @{ Name = 'Google Chrome'; Paths = @("$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe", "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe") },
-    @{ Name = 'Microsoft Edge'; Paths = @("$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe", "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:LOCALAPPDATA\Microsoft\Edge\Application\msedge.exe") },
-    @{ Name = 'Brave'; Paths = @("$env:ProgramFiles\BraveSoftware\Brave-Browser\Application\brave.exe", "$env:LOCALAPPDATA\BraveSoftware\Brave-Browser\Application\brave.exe") },
-    @{ Name = 'Chromium'; Paths = @("$env:ProgramFiles\Chromium\Application\chrome.exe", "$env:LOCALAPPDATA\Chromium\Application\chrome.exe") },
-    @{ Name = 'Vivaldi'; Paths = @("$env:ProgramFiles\Vivaldi\Application\vivaldi.exe", "$env:LOCALAPPDATA\Vivaldi\Application\vivaldi.exe") }
+$script:IsolationDir = Join-Path $env:LOCALAPPDATA 'Chrome-Max'
+$script:IsolationState = Join-Path $script:IsolationDir 'isolation.json'
+$script:GovDomains = @(
+    'max.ru', 'web.max.ru', 'gosuslugi.ru', 'esia.gosuslugi.ru',
+    'rustore.ru', 'myoffice.ru', 'myoffice.com', 'sferum.ru'
+)
+$script:GovKeywords = @(
+    'max', 'госуслуг', 'gosuslug', 'rustore', 'мойофис', 'myoffice',
+    'сферум', 'sferum', 'vk мессенджер', 'vk messenger'
 )
 
-$browser = $null
-foreach ($candidate in $candidates) {
-    foreach ($path in $candidate.Paths) {
-        if ($path -and (Test-Path -LiteralPath $path -PathType Leaf)) {
-            $browser = $path
-            Write-Host "Браузер: $($candidate.Name)"
-            break
+function Test-Admin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($id)
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Test-Keyword {
+    param([string]$Text, [string[]]$Keywords)
+    $t = $Text.ToLower()
+    foreach ($k in $Keywords) {
+        if ($t -like "*$k*") { return $true }
+    }
+    return $false
+}
+
+function Find-Browsers {
+    $candidates = @(
+        @{ Name = 'Google Chrome'; Paths = @("$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe", "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe") },
+        @{ Name = 'Microsoft Edge'; Paths = @("$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe", "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:LOCALAPPDATA\Microsoft\Edge\Application\msedge.exe") },
+        @{ Name = 'Brave'; Paths = @("$env:ProgramFiles\BraveSoftware\Brave-Browser\Application\brave.exe", "$env:LOCALAPPDATA\BraveSoftware\Brave-Browser\Application\brave.exe") },
+        @{ Name = 'Chromium'; Paths = @("$env:ProgramFiles\Chromium\Application\chrome.exe", "$env:LOCALAPPDATA\Chromium\Application\chrome.exe") },
+        @{ Name = 'Vivaldi'; Paths = @("$env:ProgramFiles\Vivaldi\Application\vivaldi.exe", "$env:LOCALAPPDATA\Vivaldi\Application\vivaldi.exe") }
+    )
+    $result = @()
+    foreach ($candidate in $candidates) {
+        foreach ($path in $candidate.Paths) {
+            if ($path -and (Test-Path -LiteralPath $path -PathType Leaf)) {
+                $result += [pscustomobject]@{ Name = $candidate.Name; Path = $path }
+                break
+            }
         }
     }
-    if ($browser) { break }
-}
-
-if (-not $browser) {
-    foreach ($name in @('chrome.exe', 'msedge.exe', 'brave.exe', 'vivaldi.exe', 'chromium.exe')) {
-        $found = Get-Command $name -ErrorAction SilentlyContinue
-        if ($found) { $browser = $found.Source; Write-Host "Браузер: $name"; break }
+    if ($result.Count -eq 0) {
+        foreach ($name in @('chrome.exe', 'msedge.exe', 'brave.exe', 'vivaldi.exe', 'chromium.exe')) {
+            $found = Get-Command $name -ErrorAction SilentlyContinue
+            if ($found) { $result += [pscustomobject]@{ Name = $name; Path = $found.Source }; break }
+        }
     }
+    return $result
 }
 
-if (-not $browser) { throw 'Chrome, Edge, Brave, Chromium или Vivaldi не найдены.' }
+function Find-GovApps {
+    $found = @()
+    $wsh = New-Object -ComObject WScript.Shell
+    $shortcutDirs = @(
+        "$env:ProgramData\Microsoft\Windows\Start Menu\Programs",
+        "$env:APPDATA\Microsoft\Windows\Start Menu\Programs"
+    )
+    foreach ($dir in $shortcutDirs) {
+        if (-not (Test-Path -LiteralPath $dir)) { continue }
+        $links = Get-ChildItem -Path $dir -Recurse -Filter *.lnk -ErrorAction SilentlyContinue
+        foreach ($link in $links) {
+            try { $shortcut = $wsh.CreateShortcut($link.FullName) } catch { continue }
+            $target = $shortcut.TargetPath
+            $text = "$($link.BaseName) $target"
+            if (Test-Keyword $text $script:GovKeywords) {
+                if ($target -and (Test-Path -LiteralPath $target -PathType Leaf)) {
+                    $found += [pscustomobject]@{ Name = $link.BaseName; Path = $target }
+                }
+            }
+        }
+    }
+
+    $regPaths = @(
+        'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    )
+    foreach ($rp in $regPaths) {
+        $entries = Get-ItemProperty -Path $rp -ErrorAction SilentlyContinue
+        foreach ($entry in $entries) {
+            $dn = $entry.DisplayName
+            if (-not $dn) { continue }
+            if (-not (Test-Keyword $dn $script:GovKeywords)) { continue }
+            $exe = $null
+            if ($entry.DisplayIcon) {
+                $exe = ($entry.DisplayIcon -replace ',\d+$', '').Trim('"')
+            }
+            if (-not $exe -or -not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+                if ($entry.InstallLocation -and (Test-Path -LiteralPath $entry.InstallLocation)) {
+                    $cand = Get-ChildItem -Path $entry.InstallLocation -Filter *.exe -File -ErrorAction SilentlyContinue | Select-Object -First 1
+                    if ($cand) { $exe = $cand.FullName }
+                }
+            }
+            $found += [pscustomobject]@{ Name = $dn; Path = $exe }
+        }
+    }
+
+    return $found |
+        Where-Object { $_.Name -notmatch 'chrome-max|max-browser' } |
+        Sort-Object Name -Unique
+}
+
+function Get-VpnAdapters {
+    $pattern = 'vpn|wireguard|openvpn|\btap\b|wintun|amnezia|tailscale|zerotier|nordlynx|mullvad|ppp|ipsec|tunnel'
+    return @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+        $_.InterfaceDescription -match $pattern -or $_.Name -match $pattern
+    })
+}
+
+function Get-PhysicalRoute {
+    param([int]$InterfaceIndex = 0)
+    $vpnIndexes = @((Get-VpnAdapters).ifIndex)
+    $routes = @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Where-Object {
+        $_.NextHop -ne '0.0.0.0' -and $vpnIndexes -notcontains $_.InterfaceIndex -and
+        ($InterfaceIndex -eq 0 -or $_.InterfaceIndex -eq $InterfaceIndex)
+    })
+    if ($routes.Count -eq 0) { return $null }
+    $scored = foreach ($r in $routes) {
+        $ifMetric = 0
+        $iface = Get-NetIPInterface -InterfaceIndex $r.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
+        if ($iface) { $ifMetric = [int]$iface.InterfaceMetric }
+        [pscustomobject]@{ Route = $r; Score = ([int]$r.RouteMetric + $ifMetric) }
+    }
+    return ($scored | Sort-Object Score | Select-Object -First 1).Route
+}
+
+function Find-AllNetworks {
+    $vpnIndexes = @((Get-VpnAdapters).ifIndex)
+    $defaultRoutes = @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue)
+    $result = @()
+    foreach ($adapter in @(Get-NetAdapter -ErrorAction SilentlyContinue)) {
+        $ip = Get-NetIPAddress -InterfaceIndex $adapter.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1
+        $route = $defaultRoutes | Where-Object { $_.InterfaceIndex -eq $adapter.ifIndex -and $_.NextHop -ne '0.0.0.0' } | Select-Object -First 1
+        $isVpn = $vpnIndexes -contains $adapter.ifIndex
+        $hasIp = ($ip -and $ip.IPAddress)
+        $hasDefault = ($null -ne $route)
+        $usable = (-not $isVpn) -and $hasIp -and $hasDefault
+        $reason = ''
+        if ($isVpn) { $reason = 'VPN/туннель — исключается' }
+        elseif (-not $hasIp) { $reason = 'нет IPv4-адреса' }
+        elseif (-not $hasDefault) { $reason = 'нет маршрута по умолчанию' }
+        $ipText = if ($hasIp) { $ip.IPAddress } else { '—' }
+        $gwText = if ($hasDefault) { $route.NextHop } else { '—' }
+        $desc = "$($adapter.InterfaceDescription); $($adapter.Status); IPv4 $ipText; gw $gwText"
+        if (-not $usable) { $desc = "$desc [$reason]" }
+        $result += [pscustomobject]@{
+            Name           = $adapter.Name
+            Description    = $desc
+            InterfaceIndex = $adapter.ifIndex
+            NextHop        = if ($hasDefault) { $route.NextHop } else { $null }
+            IPAddress      = $ipText
+            Usable         = $usable
+        }
+    }
+    return $result
+}
+
+function Select-Browser {
+    param([array]$Browsers)
+    if ($Browsers.Count -eq 1) { return $Browsers[0] }
+    Write-Host 'Доступные браузеры:'
+    for ($i = 0; $i -lt $Browsers.Count; $i++) {
+        Write-Host ("  {0,2}) {1}  ({2})" -f ($i + 1), $Browsers[$i].Name, $Browsers[$i].Path)
+    }
+    $ans = Read-Host "Выбор [1]"
+    if (-not $ans) { return $Browsers[0] }
+    $n = 0
+    if ([int]::TryParse($ans, [ref]$n) -and $n -ge 1 -and $n -le $Browsers.Count) {
+        return $Browsers[$n - 1]
+    }
+    return $Browsers[0]
+}
+
+function Select-Apps {
+    param([array]$Apps)
+    if ($Apps.Count -eq 0) { return @() }
+    Write-Host 'Найденные гос-приложения РФ (маршрут мимо VPN):'
+    for ($i = 0; $i -lt $Apps.Count; $i++) {
+        Write-Host ("  {0,2}) {1}" -f ($i + 1), $Apps[$i].Name)
+    }
+    $ans = Read-Host 'Номера через пробел/запятую, all или пусто для пропуска'
+    if (-not $ans) { return @() }
+    if ($ans -match '^\s*none\s*$') { return @() }
+    if ($ans -match 'all') { return $Apps }
+    $selected = @()
+    foreach ($tok in ($ans -split '[, ]+' | Where-Object { $_ })) {
+        $n = 0
+        if ([int]::TryParse($tok, [ref]$n) -and $n -ge 1 -and $n -le $Apps.Count) {
+            $selected += $Apps[$n - 1]
+        }
+    }
+    return $selected
+}
+
+function Select-Network {
+    param([array]$Networks)
+    if ($Networks.Count -eq 0) { return $null }
+    Write-Host 'Сетевые интерфейсы (через какой ходить мимо VPN):'
+    Write-Host '   0) автодетект — первый подходящий физический интерфейс'
+    for ($i = 0; $i -lt $Networks.Count; $i++) {
+        Write-Host ("  {0,2}) {1,-16} {2}" -f ($i + 1), $Networks[$i].Name, $Networks[$i].Description)
+    }
+    $ans = Read-Host 'Выбор [0]'
+    if (-not $ans) { return $null }
+    $n = 0
+    if ([int]::TryParse($ans, [ref]$n) -and $n -ge 1 -and $n -le $Networks.Count) {
+        $chosen = $Networks[$n - 1]
+        if (-not $chosen.Usable) {
+            Write-Warning "Интерфейс $($chosen.Name) недоступен для bypass; беру автодетект."
+            return $null
+        }
+        return $chosen
+    }
+    return $null
+}
+
+function Enable-Isolation {
+    param([array]$SelectedApps, [array]$VpnAdapters, $PhysicalRoute)
+
+    $state = [pscustomobject]@{
+        FirewallRules = @()
+        Routes        = @()
+    }
+
+    foreach ($app in $SelectedApps) {
+        if (-not $app.Path -or -not (Test-Path -LiteralPath $app.Path -PathType Leaf)) { continue }
+        $safe = ($app.Name -replace '[^\w\-]', '_')
+        foreach ($vpn in $VpnAdapters) {
+            $ruleName = "chrome-max-block-$safe-$($vpn.Name)"
+            if (-not (Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue)) {
+                New-NetFirewallRule -DisplayName $ruleName -Direction Outbound `
+                    -Program $app.Path -InterfaceAlias $vpn.Name -Action Block -Profile Any `
+                    -ErrorAction SilentlyContinue | Out-Null
+            }
+            $state.FirewallRules += $ruleName
+        }
+    }
+
+    foreach ($domain in $script:GovDomains) {
+        $ips = @()
+        try {
+            $ips = [System.Net.Dns]::GetHostAddresses($domain) |
+                Where-Object { $_.AddressFamily -eq 'InterNetwork' } |
+                ForEach-Object { $_.IPAddressToString }
+        } catch { $ips = @() }
+        foreach ($ip in ($ips | Sort-Object -Unique)) {
+            $dest = "$ip/32"
+            try {
+                New-NetRoute -DestinationPrefix $dest `
+                    -InterfaceIndex $PhysicalRoute.InterfaceIndex `
+                    -NextHop $PhysicalRoute.NextHop -RouteMetric 1 `
+                    -PolicyStore ActiveStore -ErrorAction Stop | Out-Null
+            } catch { }
+            $state.Routes += $dest
+        }
+    }
+
+    New-Item -ItemType Directory -Force -Path $script:IsolationDir | Out-Null
+    $state | ConvertTo-Json -Depth 4 | Set-Content -Path $script:IsolationState -Encoding UTF8
+}
+
+function Disable-Isolation {
+    if (-not (Test-Path -LiteralPath $script:IsolationState)) {
+        Write-Host 'Сохранённой изоляции нет.'
+        return
+    }
+    $state = Get-Content -LiteralPath $script:IsolationState -Raw | ConvertFrom-Json
+    foreach ($rule in @($state.FirewallRules)) {
+        if ($rule) { Remove-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue }
+    }
+    foreach ($dest in @($state.Routes)) {
+        if ($dest) { Remove-NetRoute -DestinationPrefix $dest -Confirm:$false -ErrorAction SilentlyContinue }
+    }
+    Remove-Item -LiteralPath $script:IsolationState -Force -ErrorAction SilentlyContinue
+    Write-Host 'Изоляция удалена.'
+}
+
+# ----- main -------------------------------------------------------------------
+
+if ($Remove) {
+    if (-not (Test-Admin)) { throw 'Для удаления изоляции нужны права администратора.' }
+    Disable-Isolation
+    return
+}
+
+$browsers = @(Find-Browsers)
+$govApps = @(Find-GovApps)
+$networks = @(Find-AllNetworks)
+
+if ($List) {
+    if ($networks.Count -gt 0) {
+        Write-Host 'Сетевые интерфейсы:'
+        $networks | ForEach-Object { Write-Host ("  - {0,-16} {1}" -f $_.Name, $_.Description) }
+    } else {
+        Write-Host 'Сетевые интерфейсы: не найдены'
+    }
+    if ($browsers.Count -gt 0) {
+        Write-Host 'Браузеры:'
+        $browsers | ForEach-Object { Write-Host ("  - {0} ({1})" -f $_.Name, $_.Path) }
+    } else {
+        Write-Host 'Браузеры: не найдены'
+    }
+    if ($govApps.Count -gt 0) {
+        Write-Host 'Гос-приложения РФ:'
+        $govApps | ForEach-Object { Write-Host ("  - {0} ({1})" -f $_.Name, $_.Path) }
+    } else {
+        Write-Host 'Гос-приложения РФ: не найдены'
+    }
+    return
+}
+
+if ($browsers.Count -eq 0) {
+    throw 'Chrome, Edge, Brave, Chromium или Vivaldi не найдены.'
+}
+
+if ($NoTui) {
+    $chosenBrowser = $browsers[0]
+    if ($Apps.Count -gt 0) {
+        $selectedApps = @($govApps | Where-Object {
+            $app = $_
+            $Apps | Where-Object { $app.Name -like "*$_*" }
+        })
+    } else {
+        $selectedApps = @()
+    }
+} else {
+    $chosenBrowser = Select-Browser -Browsers $browsers
+    $selectedApps = @(Select-Apps -Apps $govApps)
+}
+
+$chosenNetwork = $null
+if ($NoTui) {
+    if ($Network) {
+        $chosenNetwork = $networks | Where-Object {
+            $_.Name -like "*$Network*" -or $_.Description -like "*$Network*"
+        } | Select-Object -First 1
+        if ($chosenNetwork -and -not $chosenNetwork.Usable) {
+            Write-Warning "Интерфейс $($chosenNetwork.Name) недоступен для bypass; беру автодетект."
+            $chosenNetwork = $null
+        }
+    }
+} else {
+    $chosenNetwork = Select-Network -Networks $networks
+}
+
+Write-Host "Браузер: $($chosenBrowser.Name)"
+if ($chosenNetwork) {
+    Write-Host "Сеть: $($chosenNetwork.Name) — $($chosenNetwork.Description)"
+} else {
+    Write-Host 'Сеть: автодетект'
+}
 
 if ($Ephemeral) {
     $Profile = Join-Path $env:TEMP ("chrome-max-" + [guid]::NewGuid().ToString('N'))
 }
 New-Item -ItemType Directory -Force -Path $Profile | Out-Null
 
-# Windows launcher uses a dedicated browser profile. Windows VPN routing is
-# controlled by system route metrics; this launcher does not claim per-app
-# VPN bypass or modify host routes/firewall configuration.
-$arguments = @("--user-data-dir=$Profile", '--new-window', $Url)
-Start-Process -FilePath $browser -ArgumentList $arguments
+if (-not $NoIsolate -and $selectedApps.Count -gt 0) {
+    if (-not (Test-Admin)) {
+        Write-Warning 'Для изоляции нужны права администратора. Запусти PowerShell от имени администратора. Изоляция пропущена.'
+    } else {
+        $vpnAdapters = @(Get-VpnAdapters)
+        if ($chosenNetwork) {
+            $physical = [pscustomobject]@{
+                InterfaceIndex = $chosenNetwork.InterfaceIndex
+                NextHop        = $chosenNetwork.NextHop
+            }
+        } else {
+            $physical = Get-PhysicalRoute
+        }
+        if (-not $physical) {
+            Write-Warning 'Не найден физический адаптер с маршрутом по умолчанию — изоляция пропущена.'
+        } else {
+            if ($vpnAdapters.Count -eq 0) {
+                Write-Host 'VPN-адаптеры не обнаружены, только маршруты к гос-доменам.'
+            } else {
+                Write-Host ("VPN-адаптеры: " + (($vpnAdapters | ForEach-Object { $_.Name }) -join ', '))
+            }
+            Enable-Isolation -SelectedApps $selectedApps -VpnAdapters $vpnAdapters -PhysicalRoute $physical
+            Write-Host ("Изолировано приложений: {0}; маршрутов добавлено: см. {1}" -f $selectedApps.Count, $script:IsolationState)
+        }
+    }
+}
+
+$argLine = "--user-data-dir=`"$Profile`" --new-window `"$Url`""
+Start-Process -FilePath $chosenBrowser.Path -ArgumentList $argLine

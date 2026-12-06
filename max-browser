@@ -2,9 +2,12 @@
 # chrome-max: Chrome в одноразовом netns. Трафик идёт только через физический
 # wlan0/wwan0/wan0/lan0, полностью мимо tun/wg/awg и других VPN-интерфейсов,
 # окружение создаётся при старте и уничтожается после закрытия последнего окна.
-# Память ограничена 1 ГБ (systemd scope, swap запрещён).
+# Память браузера ограничена systemd scope (по умолчанию 1 ГБ, swap запрещён).
+# Дополнительно находит установленные гос-приложения РФ (MAX, Госуслуги и т.п.)
+# и по желанию запускает выбранные из них внутри того же netns — мимо VPN.
 # Использование:
-#   sudo chrome-max [--ephemeral] [--tab ПОДСТРОКА] [--url URL] [аргументы chrome]
+#   sudo chrome-max [--ephemeral] [--tab ПОДСТРОКА] [--url URL] [--no-tui] [аргументы chrome]
+#   sudo chrome-max --list   — показать найденные браузеры и гос-приложения
 #   sudo chrome-max --kill   — прибить изолированный Chrome и снести окружение
 #   --tab max.ru  — найти открытую вкладку в основном Chrome (сессии → история → :9222)
 #                    и открыть её в изолированном процессе; фолбэк https://web.max.ru/
@@ -23,32 +26,10 @@ FWD_CHAIN=CHROME_MAX_EGRESS
 CHROME="${CHROME:-}"
 LOCK=/run/chrome-max.lock
 
-NAME="${SUDO_USER:-ngdev}"
+NAME="${SUDO_USER:-$(id -un)}"
 UID_="$(id -u "$NAME")"
 HOME_="$(getent passwd "$NAME" | cut -d: -f6)"
 PROFILE_BASE="$HOME_/.config/chrome-max"
-
-if [ "$(id -u)" -ne 0 ]; then
-  echo "запускать через sudo: sudo $0" >&2
-  exit 1
-fi
-
-EPHEMERAL=0
-KILL=0
-TAB_PATTERN=""
-URLS=()
-CHROME_ARGS=()
-
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --ephemeral) EPHEMERAL=1; shift ;;
-    --kill) KILL=1; shift ;;
-    --tab) TAB_PATTERN="${2:?--tab требует подстроку URL}"; shift 2 ;;
-    --url) URLS+=("${2:?--url требует адрес}"); shift 2 ;;
-    --) shift; while [ "$#" -gt 0 ]; do CHROME_ARGS+=("$1"); shift; done ;;
-    *) CHROME_ARGS+=("$1"); shift ;;
-  esac
-done
 
 log() { printf '[chrome-max] %s\n' "$*" >&2; }
 
@@ -57,9 +38,26 @@ WAN_GW=""
 WAN_SRC=""
 WAN_NET=""
 
+# Список доступных физических сетей для меню (интерфейс/IP/шлюз).
+WAN_LIST_IF=()
+WAN_LIST_IP=()
+WAN_LIST_GW=()
+
+# Найденные браузеры и приложения заполняются функциями detect_*.
+BROWSER_NAMES=()
+BROWSER_PATHS=()
+BROWSER_CHOICE=""
+GOV_NAMES=()
+GOV_EXECS=()
+LAUNCH_IDX=()
+APP_PIDS=()
+
+# Ключевые слова гос-приложений РФ: имя .desktop-файла / Exec / Name (в нижнем регистре).
+GOV_KEYWORDS=(max госуслуг gosuslug rustore мойофис myoffice сферум sferum "vk мессенджер" "vk messenger")
+
 is_vpn_device() {
   case "$1" in
-    tun*|tap*|wg*|awg*|ppp*|ipsec*|amnezia*|vpn*|tailscale*|zt*|nordlynx*|mullvad*)
+    tun*|tap*|wg*|awg*|amn*|ppp*|ipsec*|amnezia*|vpn*|tailscale*|zt*|nordlynx*|mullvad*)
       return 0
       ;;
     *)
@@ -131,25 +129,258 @@ select_wan() {
   return 1
 }
 
+iface_kind() {
+  local n="$1" sys="/sys/class/net/$1"
+  case "$n" in
+    lo) echo "loopback — локальная петля"; return ;;
+  esac
+  if is_vpn_device "$n"; then echo "VPN/туннель — исключается"; return; fi
+  case "$n" in
+    docker*|veth*|virbr*|br-*|cni*|flannel*|cali*|vmnet*|vboxnet*|lxc*|lxd*)
+      echo "виртуальный/контейнерный — не физический WAN"; return ;;
+    br*|bond*|team*) echo "мост/агрегация — не физический WAN"; return ;;
+  esac
+  if [ -e "$sys/wireless" ] || [ -e "$sys/phy80211" ]; then
+    echo "Wi-Fi — физический интерфейс"; return
+  fi
+  if [ -e "$sys/device" ]; then echo "Ethernet/USB — физический интерфейс"; return; fi
+  echo "сетевой интерфейс"
+}
+
+iface_state() {
+  ip -o link show dev "$1" 2>/dev/null \
+    | awk '{for (i = 1; i <= NF; i++) if ($i == "state") { print $(i + 1); exit }}'
+}
+
+iface_ipv4() {
+  ip -4 -o addr show dev "$1" scope global 2>/dev/null \
+    | awk 'NR == 1 { sub("/.*", "", $4); print $4 }'
+}
+
+iface_gw() {
+  ip -4 route show table all 2>/dev/null \
+    | awk -v dev="$1" '$1 == "default" { d = ""; g = ""; for (i = 1; i <= NF; i++) { if ($i == "dev") d = $(i + 1); if ($i == "via") g = $(i + 1) } if (d == dev) { print (g == "" ? "" : g); exit } }'
+}
+
+iface_has_default() {
+  ip -4 route show table all 2>/dev/null | grep -Eq "^default( |.* )dev $1( |$)"
+}
+
+# Собирает ВСЕ сетевые интерфейсы с пояснением и признаком пригодности для bypass.
+NET_IF=()
+NET_DESC=()
+NET_IP=()
+NET_GW=()
+NET_OK=()
+detect_all_networks() {
+  NET_IF=(); NET_DESC=(); NET_IP=(); NET_GW=(); NET_OK=()
+  local name ip gw kind state usable is_candidate reason
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    kind=$(iface_kind "$name")
+    state=$(iface_state "$name")
+    ip=$(iface_ipv4 "$name")
+    gw=$(iface_gw "$name")
+    is_candidate=0
+    case " ${WAN_CANDIDATES[*]} " in *" $name "*) is_candidate=1 ;; esac
+    usable=0 reason=""
+    if is_vpn_device "$name"; then
+      reason="VPN/туннель — исключается"
+    elif [ "$name" = "lo" ]; then
+      reason="loopback — не WAN"
+    elif [ "$is_candidate" = 0 ]; then
+      reason="не из списка физических WAN"
+    elif [ -z "$ip" ]; then
+      reason="нет IPv4-адреса"
+    elif ! iface_has_default "$name"; then
+      reason="нет маршрута по умолчанию"
+    else
+      usable=1
+    fi
+    local gwtext="—"; [ -n "$gw" ] && gwtext="$gw"
+    local iptext="—"; [ -n "$ip" ] && iptext="$ip"
+    local statetext="—"; [ -n "$state" ] && statetext="$state"
+    local desc="${kind}; ${statetext}; IPv4 ${iptext}; gw ${gwtext}"
+    [ "$usable" = 0 ] && desc="${desc} [${reason:-недоступно}]"
+    NET_IF+=("$name")
+    NET_DESC+=("$desc")
+    NET_IP+=("$ip")
+    NET_GW+=("$gw")
+    NET_OK+=("$usable")
+  done < <(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | cut -d@ -f1)
+}
+
+choose_wan() {
+  if [ -n "$WAN" ]; then
+    log "сеть (из WAN): $WAN"
+    return 0
+  fi
+  detect_all_networks
+  if [ "$TUI" != 1 ]; then
+    return 0
+  fi
+  local i ans n sel
+  printf '[chrome-max] выбор сети (физический WAN), через который ходить мимо VPN:\n' >&2
+  printf '   0) автодетект — первый подходящий физический интерфейс\n' >&2
+  for i in "${!NET_IF[@]}"; do
+    printf '  %2d) %-10s %s\n' "$((i + 1))" "${NET_IF[$i]}" "${NET_DESC[$i]}" >&2
+  done
+  printf 'Выбор [0]: ' >&2
+  read -r ans || ans=""
+  ans="${ans:-0}"
+  case "$ans" in *[!0-9]*) ans=0 ;; esac
+  if [ "$ans" -eq 0 ]; then
+    log "сеть: автодетект"
+    return 0
+  fi
+  n=$((ans - 1))
+  if [ "$n" -lt 0 ] || [ "$n" -ge "${#NET_IF[@]}" ]; then
+    log "нет такого интерфейса, беру автодетект"
+    return 0
+  fi
+  if [ "${NET_OK[$n]}" != 1 ]; then
+    log "интерфейс ${NET_IF[$n]} недоступен для bypass (${NET_DESC[$n]}); беру автодетект"
+    return 0
+  fi
+  WAN="${NET_IF[$n]}"
+  log "сеть: $WAN"
+  return 0
+}
+
 uenv() {
   runuser -u "$NAME" -- systemctl --user show-environment 2>/dev/null \
     | sed -n "s/^$1=//p" | head -n1 || true
 }
 
-find_browser() {
+detect_browsers() {
+  BROWSER_NAMES=()
+  BROWSER_PATHS=()
+  local candidate p
+  for candidate in google-chrome-stable google-chrome chromium chromium-browser \
+                   microsoft-edge-stable microsoft-edge brave-browser brave vivaldi-stable opera; do
+    p=$(command -v "$candidate" 2>/dev/null || true)
+    [ -n "$p" ] && [ -x "$p" ] || continue
+    BROWSER_NAMES+=("$candidate")
+    BROWSER_PATHS+=("$p")
+  done
+}
+
+detect_gov_apps() {
+  GOV_NAMES=()
+  GOV_EXECS=()
+  local -A seen=()
+  local dirs=(
+    /usr/share/applications
+    "$HOME_/.local/share/applications"
+    /var/lib/flatpak/exports/share/applications
+    "$HOME_/.local/share/flatpak/exports/share/applications"
+    /var/lib/snapd/desktop/applications
+  )
+  local d f name exec_line lower
+  for d in "${dirs[@]}"; do
+    [ -d "$d" ] || continue
+    while IFS= read -r -d '' f; do
+      name=$(sed -n 's/^Name=//p' "$f" | head -n1)
+      [ -n "$name" ] || continue
+      exec_line=$(sed -n 's/^Exec=//p' "$f" | head -n1)
+      # не показывать собственные лаунчеры chrome-max
+      if [[ "${exec_line,,}" == *chrome-max* || "${exec_line,,}" == *max-browser* ]]; then
+        continue
+      fi
+      lower="${name,,}"
+      local matched=0 kw
+      for kw in "${GOV_KEYWORDS[@]}"; do
+        if [[ "$lower" == *"$kw"* ]]; then matched=1; break; fi
+      done
+      if [ "$matched" = 0 ]; then
+        lower="${f,,}"
+        for kw in "${GOV_KEYWORDS[@]}"; do
+          if [[ "$lower" == *"$kw"* ]]; then matched=1; break; fi
+        done
+      fi
+      [ "$matched" = 1 ] || continue
+      [ -n "${seen["$name"]:-}" ] && continue
+      seen["$name"]=1
+      exec_line=$(printf '%s' "$exec_line" | sed -E 's/ ?%[fFuUdDnNickvm]//g')
+      GOV_NAMES+=("$name")
+      GOV_EXECS+=("$exec_line")
+    done < <(find "$d" -maxdepth 2 -type f -name '*.desktop' -print0 2>/dev/null)
+  done
+}
+
+choose_browser() {
   if [ -n "$CHROME" ] && [ -x "$CHROME" ]; then
+    BROWSER_CHOICE="$CHROME"
+    log "браузер (из CHROME): $CHROME"
     return 0
   fi
-  local candidate
-  for candidate in google-chrome-stable google-chrome chromium chromium-browser microsoft-edge-stable microsoft-edge brave-browser brave vivaldi-stable opera; do
-    CHROME=$(command -v "$candidate" 2>/dev/null || true)
-    [ -n "$CHROME" ] && [ -x "$CHROME" ] && {
-      log "браузер: $CHROME"
-      return 0
-    }
+  detect_browsers
+  if [ "${#BROWSER_PATHS[@]}" -eq 0 ]; then
+    log "не найден поддерживаемый браузер (Chrome/Chromium/Edge/Brave/Vivaldi/Opera)"
+    return 1
+  fi
+  if [ "$TUI" = 1 ] && [ "${#BROWSER_PATHS[@]}" -gt 1 ]; then
+    local i ans
+    printf '[chrome-max] выберите браузер:\n' >&2
+    for i in "${!BROWSER_PATHS[@]}"; do
+      printf '  %2d) %s  (%s)\n' "$((i + 1))" "${BROWSER_NAMES[$i]}" "${BROWSER_PATHS[$i]}" >&2
+    done
+    printf '  %2d) без браузера (только приложения)\n' "$(( ${#BROWSER_PATHS[@]} + 1 ))" >&2
+    printf 'Выбор [1]: ' >&2
+    read -r ans || ans=""
+    ans="${ans:-1}"
+    case "$ans" in
+      *[!0-9]*) ans=1 ;;
+    esac
+    if [ "$ans" -ge 1 ] && [ "$ans" -le "${#BROWSER_PATHS[@]}" ]; then
+      BROWSER_CHOICE="${BROWSER_PATHS[$((ans - 1))]}"
+    else
+      BROWSER_CHOICE=""
+    fi
+  else
+    BROWSER_CHOICE="${BROWSER_PATHS[0]}"
+  fi
+  [ -n "$BROWSER_CHOICE" ] && log "браузер: $BROWSER_CHOICE"
+  return 0
+}
+
+choose_apps() {
+  LAUNCH_IDX=()
+  detect_gov_apps
+  if [ "${#GOV_NAMES[@]}" -eq 0 ]; then
+    log "гос-приложения РФ не найдены"
+    return 0
+  fi
+  if [ "$TUI" != 1 ]; then
+    return 0
+  fi
+  local i ans tok idx
+  printf '[chrome-max] найдены гос-приложения РФ (запуск мимо VPN в netns %s):\n' "$NS" >&2
+  for i in "${!GOV_NAMES[@]}"; do
+    printf '  %2d) %s\n' "$((i + 1))" "${GOV_NAMES[$i]}" >&2
   done
-  log "не найден поддерживаемый браузер (Chrome/Chromium/Edge/Brave/Vivaldi/Opera)"
-  return 1
+  printf 'Выберите номера через пробел/запятую, all или пусто для пропуска: ' >&2
+  read -r ans || ans=""
+  ans="${ans//,/ }"
+  shopt -s nocasematch
+  if [ -z "${ans// /}" ] || [[ "$ans" == none ]]; then
+    shopt -u nocasematch
+    return 0
+  fi
+  if [[ "$ans" == *all* ]]; then
+    shopt -u nocasematch
+    for i in "${!GOV_NAMES[@]}"; do LAUNCH_IDX+=("$i"); done
+    return 0
+  fi
+  shopt -u nocasematch
+  for tok in $ans; do
+    case "$tok" in *[!0-9]*) continue ;; esac
+    idx=$((tok - 1))
+    if [ "$idx" -ge 0 ] && [ "$idx" -lt "${#GOV_NAMES[@]}" ]; then
+      LAUNCH_IDX+=("$idx")
+    fi
+  done
+  return 0
 }
 
 # Ищет URL открытой вкладки с подстрокой $1: DevTools (:9222) → файлы сессий → History.
@@ -277,6 +508,84 @@ cleanup() {
   exit "$rc"
 }
 
+launch_apps() {
+  local i idx exec_line
+  for i in "${LAUNCH_IDX[@]}"; do
+    exec_line="${GOV_EXECS[$i]}"
+    [ -n "$exec_line" ] || continue
+    log "запуск в $NS мимо VPN: ${GOV_NAMES[$i]}"
+    ip netns exec "$NS" runuser -u "$NAME" -- env \
+      HOME="$HOME_" USER="$NAME" LOGNAME="$NAME" \
+      XDG_RUNTIME_DIR="/run/user/$UID_" XDG_SESSION_TYPE="$(uenv XDG_SESSION_TYPE)" \
+      DBUS_SESSION_BUS_ADDRESS="$DB" WAYLAND_DISPLAY="$WD" DISPLAY="$XD" \
+      bash -c "$exec_line" >/dev/null 2>&1 &
+    APP_PIDS+=("$!")
+  done
+}
+
+usage() {
+  sed -n '2,12p' "$0" >&2
+  exit "${1:-0}"
+}
+
+# ---- разбор аргументов -------------------------------------------------------
+EPHEMERAL=0
+KILL=0
+TAB_PATTERN=""
+URLS=()
+CHROME_ARGS=()
+TUI=0
+NO_TUI=0
+LIST_ONLY=0
+[ -t 0 ] && [ -t 1 ] && TUI=1
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --ephemeral) EPHEMERAL=1; shift ;;
+    --kill) KILL=1; shift ;;
+    --list) LIST_ONLY=1; shift ;;
+    --no-tui) NO_TUI=1; TUI=0; shift ;;
+    -h|--help) usage 0 ;;
+    --tab) TAB_PATTERN="${2:?--tab требует подстроку URL}"; shift 2 ;;
+    --url) URLS+=("${2:?--url требует адрес}"); shift 2 ;;
+    --) shift; while [ "$#" -gt 0 ]; do CHROME_ARGS+=("$1"); shift; done ;;
+    *) CHROME_ARGS+=("$1"); shift ;;
+  esac
+done
+
+# ---- --list: показать найденное и выйти --------------------------------------
+if [ "$LIST_ONLY" = 1 ]; then
+  detect_all_networks
+  printf 'Сетевые интерфейсы:\n'
+  for i in "${!NET_IF[@]}"; do
+    printf '  - %-10s %s\n' "${NET_IF[$i]}" "${NET_DESC[$i]}"
+  done
+  detect_browsers
+  if [ "${#BROWSER_PATHS[@]}" -gt 0 ]; then
+    printf 'Браузеры:\n'
+    for i in "${!BROWSER_PATHS[@]}"; do
+      printf '  - %s (%s)\n' "${BROWSER_NAMES[$i]}" "${BROWSER_PATHS[$i]}"
+    done
+  else
+    printf 'Браузеры: не найдены\n'
+  fi
+  detect_gov_apps
+  if [ "${#GOV_NAMES[@]}" -gt 0 ]; then
+    printf 'Гос-приложения РФ:\n'
+    for i in "${!GOV_NAMES[@]}"; do
+      printf '  - %s (%s)\n' "${GOV_NAMES[$i]}" "${GOV_EXECS[$i]}"
+    done
+  else
+    printf 'Гос-приложения РФ: не найдены\n'
+  fi
+  exit 0
+fi
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "запускать через sudo: sudo $0" >&2
+  exit 1
+fi
+
 if [ "$KILL" = 1 ]; then
   exec 9>"$LOCK"
   flock -x 9
@@ -301,6 +610,8 @@ fi
 
 exec 9>"$LOCK"
 trap cleanup EXIT INT TERM
+
+choose_wan
 
 flock -x 9
 setup
@@ -329,6 +640,10 @@ WD="$(uenv WAYLAND_DISPLAY)"; WD="${WD:-wayland-0}"
 XD="$(uenv DISPLAY)"; XD="${XD:-:0}"
 DB="$(uenv DBUS_SESSION_BUS_ADDRESS)"; DB="${DB:-unix:path=/run/user/$UID_/bus}"
 
+choose_browser || true
+choose_apps
+launch_apps
+
 have_url=0
 for a in "${URLS[@]}" "${CHROME_ARGS[@]}"; do
   case "$a" in http://*|https://*) have_url=1 ;; esac
@@ -344,14 +659,22 @@ if [ "$have_url" -eq 0 ] && [ -n "$TAB_PATTERN" ]; then
   fi
 fi
 
-log "запуск Chrome в $NS (RAM: max 1G, swap 0)"
-find_browser
-ip netns exec "$NS" systemd-run --scope --quiet --collect \
-  --unit="chrome-max-$$" \
-  -p MemoryMax=1G -p MemorySwapMax=0 \
-  runuser -u "$NAME" -- env \
-  HOME="$HOME_" USER="$NAME" LOGNAME="$NAME" \
-  XDG_RUNTIME_DIR="/run/user/$UID_" XDG_SESSION_TYPE="$(uenv XDG_SESSION_TYPE)" \
-  DBUS_SESSION_BUS_ADDRESS="$DB" WAYLAND_DISPLAY="$WD" DISPLAY="$XD" \
-  "$CHROME" --user-data-dir="$PROFILE" --class=chrome-max \
-  --disable-background-mode "${URLS[@]}" "${CHROME_ARGS[@]}"
+launched_browser=0
+if [ -n "$BROWSER_CHOICE" ]; then
+  log "запуск браузера в $NS (RAM: max 1G, swap 0)"
+  ip netns exec "$NS" systemd-run --scope --quiet --collect \
+    --unit="chrome-max-$$" \
+    -p MemoryMax=1G -p MemorySwapMax=0 \
+    runuser -u "$NAME" -- env \
+    HOME="$HOME_" USER="$NAME" LOGNAME="$NAME" \
+    XDG_RUNTIME_DIR="/run/user/$UID_" XDG_SESSION_TYPE="$(uenv XDG_SESSION_TYPE)" \
+    DBUS_SESSION_BUS_ADDRESS="$DB" WAYLAND_DISPLAY="$WD" DISPLAY="$XD" \
+    "$BROWSER_CHOICE" --user-data-dir="$PROFILE" --class=chrome-max \
+    --disable-background-mode "${URLS[@]}" "${CHROME_ARGS[@]}"
+  launched_browser=1
+fi
+
+if [ "$launched_browser" = 0 ] && [ "${#APP_PIDS[@]}" -gt 0 ]; then
+  log "браузер не выбран, жду закрытия запущенных приложений"
+  wait "${APP_PIDS[@]}" 2>/dev/null || true
+fi
