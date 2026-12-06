@@ -15,6 +15,8 @@
 
 ## Linux: `max-browser`
 
+При запуске скрипт определяет ОС (`uname -s`) и Linux-дистрибутив (`/etc/os-release`, fallback: `lsb_release`/`/etc/debian_version`/`/etc/redhat-release`) и печатает это в лог/`--list`. Для `--list` на macOS он показывает информацию о системе и браузерах, но не пытается использовать Linux netns/iptables. Для реального bypass-запуска поддерживается только Linux (netns/iptables); на macOS скрипт завершится с пояснением, т.к. там другой сетевой стек.
+
 ### Как это работает
 
 - Создаётся сетевой namespace `maxnet` c парой `veth` и адресами `10.200.0.0/24`.

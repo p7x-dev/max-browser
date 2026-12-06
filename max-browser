@@ -33,6 +33,105 @@ PROFILE_BASE="$HOME_/.config/chrome-max"
 
 log() { printf '[chrome-max] %s\n' "$*" >&2; }
 
+OS_TYPE=""
+DISTRO_ID=""
+DISTRO_ID_LIKE=""
+DISTRO_NAME=""
+
+detect_platform() {
+  local uname_s
+  uname_s=$(uname -s 2>/dev/null || echo unknown)
+  case "$uname_s" in
+    Linux) OS_TYPE="linux" ;;
+    Darwin) OS_TYPE="macos" ;;
+    *) OS_TYPE="unknown" ;;
+  esac
+
+  if [ "$OS_TYPE" = "linux" ]; then
+    if [ -r /etc/os-release ]; then
+      DISTRO_ID=$(sed -n 's/^ID=//p' /etc/os-release | head -n1 | tr -d '"')
+      DISTRO_ID_LIKE=$(sed -n 's/^ID_LIKE=//p' /etc/os-release | head -n1 | tr -d '"')
+      DISTRO_NAME=$(sed -n 's/^NAME=//p' /etc/os-release | head -n1 | tr -d '"')
+    elif command -v lsb_release >/dev/null 2>&1; then
+      DISTRO_ID=$(lsb_release -si 2>/dev/null | tr '[:upper:]' '[:lower:]' || echo unknown)
+      DISTRO_NAME=$(lsb_release -sd 2>/dev/null | tr -d '"' || echo Linux)
+    elif [ -r /etc/debian_version ]; then
+      DISTRO_ID="debian"
+      DISTRO_NAME="Debian"
+    elif [ -r /etc/redhat-release ]; then
+      DISTRO_ID="rhel"
+      DISTRO_NAME="$(cat /etc/redhat-release)"
+    else
+      DISTRO_ID="unknown"
+      DISTRO_NAME="Linux"
+    fi
+    [ -n "$DISTRO_ID" ] || DISTRO_ID="unknown"
+    [ -n "$DISTRO_NAME" ] || DISTRO_NAME="Linux"
+  elif [ "$OS_TYPE" = "macos" ]; then
+    DISTRO_ID="macos"
+    DISTRO_ID_LIKE="darwin"
+    DISTRO_NAME="macOS"
+    if command -v sw_vers >/dev/null 2>&1; then
+      local v
+      v=$(sw_vers -productVersion 2>/dev/null || true)
+      [ -n "$v" ] && DISTRO_NAME="macOS $v"
+    fi
+  else
+    DISTRO_ID="unknown"
+    DISTRO_ID_LIKE=""
+    DISTRO_NAME="$uname_s"
+  fi
+}
+
+require_supported_platform() {
+  case "$OS_TYPE" in
+    linux)
+      return 0
+      ;;
+    macos)
+      log "обнаружена система: $DISTRO_NAME"
+      log "macOS не поддерживает изоляцию через ip netns/iptables; используйте отдельную macOS-реализацию или VPN split tunneling"
+      return 1
+      ;;
+    *)
+      log "неподдерживаемая система: $DISTRO_NAME (ожидается Linux или macOS)"
+      return 1
+      ;;
+  esac
+}
+
+require_linux_tools() {
+  local missing=() cmd
+  for cmd in ip iptables runuser getent systemd-run sysctl; do
+    command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+  done
+  if [ "${#missing[@]}" -gt 0 ]; then
+    log "не найдены команды: ${missing[*]}"
+    case "$DISTRO_ID $DISTRO_ID_LIKE" in
+      *debian*|*ubuntu*|*linuxmint*|*pop*|*kali*)
+        log "установка (Debian/Ubuntu): sudo apt install iproute2 iptables util-linux systemd procps"
+        ;;
+      *fedora*|*rhel*|*centos*|*rocky*|*alma*)
+        log "установка (Fedora/RHEL): sudo dnf install iproute iptables util-linux systemd procps-ng"
+        ;;
+      *arch*|*manjaro*|*endeavouros*)
+        log "установка (Arch): sudo pacman -S iproute2 iptables util-linux systemd procps-ng"
+        ;;
+      *opensuse*|*suse*)
+        log "установка (openSUSE): sudo zypper install iproute2 iptables util-linux systemd procps"
+        ;;
+      *alpine*)
+        log "установка (Alpine): sudo apk add iproute2 iptables util-linux"
+        ;;
+      *)
+        log "установите пакеты с: ip, iptables, runuser, systemd-run, sysctl"
+        ;;
+    esac
+    return 1
+  fi
+  return 0
+}
+
 VPN_DEVICES=()
 WAN_GW=""
 WAN_SRC=""
@@ -673,11 +772,20 @@ done
 
 # ---- --list: показать найденное и выйти --------------------------------------
 if [ "$LIST_ONLY" = 1 ]; then
-  detect_all_networks
-  printf 'Сетевые интерфейсы:\n'
-  for i in "${!NET_IF[@]}"; do
-    printf '  - %-10s %s\n' "${NET_IF[$i]}" "${NET_DESC[$i]}"
-  done
+  detect_platform
+  printf 'Система: %s (%s)\n' "$DISTRO_NAME" "$OS_TYPE"
+  if [ "$OS_TYPE" = "linux" ]; then
+    [ -n "$DISTRO_ID" ] && printf 'Дистрибутив: %s%s\n' "$DISTRO_ID" "${DISTRO_ID_LIKE:+ (like: $DISTRO_ID_LIKE)}"
+    detect_all_networks
+    printf 'Сетевые интерфейсы:\n'
+    for i in "${!NET_IF[@]}"; do
+      printf '  - %-10s %s\n' "${NET_IF[$i]}" "${NET_DESC[$i]}"
+    done
+  elif [ "$OS_TYPE" = "macos" ]; then
+    printf 'Сеть: macOS использует другой сетевой стек (не Linux netns/iptables); режим обхода VPN здесь не реализован.\n'
+  else
+    printf 'Сеть: неподдерживаемая платформа для сетевой изоляции.\n'
+  fi
   detect_browsers
   if [ "${#BROWSER_EXECS[@]}" -gt 0 ]; then
     printf 'Браузеры:\n'
@@ -698,6 +806,11 @@ if [ "$LIST_ONLY" = 1 ]; then
   fi
   exit 0
 fi
+
+detect_platform
+require_supported_platform || exit 1
+log "система: $DISTRO_NAME ($DISTRO_ID)"
+require_linux_tools || exit 1
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "запускать через sudo: sudo $0" >&2
