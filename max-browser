@@ -1,0 +1,357 @@
+#!/bin/bash
+# chrome-max: Chrome в одноразовом netns. Трафик идёт только через физический
+# wlan0/wwan0/wan0/lan0, полностью мимо tun/wg/awg и других VPN-интерфейсов,
+# окружение создаётся при старте и уничтожается после закрытия последнего окна.
+# Память ограничена 1 ГБ (systemd scope, swap запрещён).
+# Использование:
+#   sudo chrome-max [--ephemeral] [--tab ПОДСТРОКА] [--url URL] [аргументы chrome]
+#   sudo chrome-max --kill   — прибить изолированный Chrome и снести окружение
+#   --tab max.ru  — найти открытую вкладку в основном Chrome (сессии → история → :9222)
+#                    и открыть её в изолированном процессе; фолбэк https://web.max.ru/
+set -euo pipefail
+
+NS=maxnet
+SUBNET=10.200.0.0/24
+HOST_IP=10.200.0.1
+NS_IP=10.200.0.2
+WAN="${WAN:-}"
+WAN_CANDIDATES=(wlan0 wwan0 wan0 lan0)
+ROUTE_TABLE=51821
+# Keep this rule ahead of VPN policy rules. Priority 0 is reserved for local.
+PRIO=5
+FWD_CHAIN=CHROME_MAX_EGRESS
+CHROME="${CHROME:-}"
+LOCK=/run/chrome-max.lock
+
+NAME="${SUDO_USER:-ngdev}"
+UID_="$(id -u "$NAME")"
+HOME_="$(getent passwd "$NAME" | cut -d: -f6)"
+PROFILE_BASE="$HOME_/.config/chrome-max"
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "запускать через sudo: sudo $0" >&2
+  exit 1
+fi
+
+EPHEMERAL=0
+KILL=0
+TAB_PATTERN=""
+URLS=()
+CHROME_ARGS=()
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --ephemeral) EPHEMERAL=1; shift ;;
+    --kill) KILL=1; shift ;;
+    --tab) TAB_PATTERN="${2:?--tab требует подстроку URL}"; shift 2 ;;
+    --url) URLS+=("${2:?--url требует адрес}"); shift 2 ;;
+    --) shift; while [ "$#" -gt 0 ]; do CHROME_ARGS+=("$1"); shift; done ;;
+    *) CHROME_ARGS+=("$1"); shift ;;
+  esac
+done
+
+log() { printf '[chrome-max] %s\n' "$*" >&2; }
+
+VPN_DEVICES=()
+WAN_GW=""
+WAN_SRC=""
+WAN_NET=""
+
+is_vpn_device() {
+  case "$1" in
+    tun*|tap*|wg*|awg*|ppp*|ipsec*|amnezia*|vpn*|tailscale*|zt*|nordlynx*|mullvad*)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+detect_vpn_devices() {
+  VPN_DEVICES=()
+  local device
+  while IFS= read -r device; do
+    [ -n "$device" ] || continue
+    if is_vpn_device "$device"; then
+      VPN_DEVICES+=("$device")
+    fi
+  done < <(ip -o link show | awk -F': ' '{print $2}' | cut -d@ -f1)
+  if [ "${#VPN_DEVICES[@]}" -gt 0 ]; then
+    log "обнаружены VPN-интерфейсы: ${VPN_DEVICES[*]} (будут исключены)"
+  else
+    log "VPN-интерфейсы по именам не обнаружены"
+  fi
+}
+
+read_wan_details() {
+  local candidate="$1"
+  WAN_SRC=$(ip -4 -o addr show dev "$candidate" scope global \
+    | awk 'NR == 1 { sub("/.*", "", $4); print $4 }')
+  WAN_NET=$(ip -4 route show dev "$candidate" proto kernel scope link \
+    | awk 'NR == 1 { print $1 }')
+  WAN_GW=$(ip -4 route show table all \
+    | awk -v dev="$candidate" '$1 == "default" { d = ""; g = ""; for (i = 1; i <= NF; i++) { if ($i == "dev") d = $(i + 1); if ($i == "via") g = $(i + 1) } if (d == dev && g != "") { print g; exit } }')
+  if [ -z "$WAN_GW" ] && command -v nmcli >/dev/null 2>&1; then
+    WAN_GW=$(nmcli -g IP4.GATEWAY device show "$candidate" 2>/dev/null \
+      | sed -n '/./{/^--$/d;p;}' | head -n1)
+  fi
+}
+
+select_wan() {
+  detect_vpn_devices
+  if [ -n "$WAN" ]; then
+    case " ${WAN_CANDIDATES[*]} " in
+      *" $WAN "*) ;;
+      *) log "интерфейс $WAN не разрешён; разрешены: ${WAN_CANDIDATES[*]}"; return 1 ;;
+    esac
+    is_vpn_device "$WAN" && { log "интерфейс $WAN определён как VPN"; return 1; }
+    read_wan_details "$WAN"
+    [ -n "$WAN_SRC" ] && [ -n "$WAN_NET" ] || {
+      log "у интерфейса $WAN нет IPv4-сети"; return 1;
+    }
+    [ -n "$WAN_GW" ] || ip -4 route show table all \
+      | grep -Eq "^default( |.* )dev $WAN( |$)" || {
+        log "не найден маршрут наружу через $WAN"; return 1;
+      }
+    return 0
+  fi
+  local candidate
+  for candidate in "${WAN_CANDIDATES[@]}"; do
+    is_vpn_device "$candidate" && continue
+    read_wan_details "$candidate"
+    if [ -n "$WAN_SRC" ] && [ -n "$WAN_NET" ] \
+      && { [ -n "$WAN_GW" ] || ip -4 route show table all \
+        | grep -Eq "^default( |.* )dev $candidate( |$)"; }; then
+      WAN="$candidate"
+      return 0
+    fi
+  done
+  log "не найден физический WAN-интерфейс; разрешены: ${WAN_CANDIDATES[*]}"
+  return 1
+}
+
+uenv() {
+  runuser -u "$NAME" -- systemctl --user show-environment 2>/dev/null \
+    | sed -n "s/^$1=//p" | head -n1 || true
+}
+
+find_browser() {
+  if [ -n "$CHROME" ] && [ -x "$CHROME" ]; then
+    return 0
+  fi
+  local candidate
+  for candidate in google-chrome-stable google-chrome chromium chromium-browser microsoft-edge-stable microsoft-edge brave-browser brave vivaldi-stable opera; do
+    CHROME=$(command -v "$candidate" 2>/dev/null || true)
+    [ -n "$CHROME" ] && [ -x "$CHROME" ] && {
+      log "браузер: $CHROME"
+      return 0
+    }
+  done
+  log "не найден поддерживаемый браузер (Chrome/Chromium/Edge/Brave/Vivaldi/Opera)"
+  return 1
+}
+
+# Ищет URL открытой вкладки с подстрокой $1: DevTools (:9222) → файлы сессий → History.
+find_tab_url() {
+  local pat="$1" u f h tmp q
+  q=${pat//\'/\'\'}
+
+  if command -v curl >/dev/null 2>&1; then
+    u=$(curl -sf --max-time 1 http://127.0.0.1:9222/json/list 2>/dev/null \
+        | grep -oE '"url"[[:space:]]*:[[:space:]]*"https?://[^"]+"' \
+        | sed -E 's/.*"(https?:\/\/[^"]+)"/\1/' \
+        | grep -iF -- "$pat" | head -n1 || true)
+    if [ -n "$u" ]; then printf '%s' "$u"; return 0; fi
+  fi
+
+  while IFS= read -r -d '' f; do
+    u=$(grep -aoE 'https?://[A-Za-z0-9:/?#@!$&()*+,;=._~%-]+' "$f" 2>/dev/null \
+        | grep -iF -- "$pat" | tail -n1 || true)
+    if [ -n "$u" ]; then printf '%s' "$u"; return 0; fi
+  done < <(find "$HOME_/.config/google-chrome" "$HOME_/.config/chromium" \
+             -maxdepth 3 -type f \( -name 'Session_*' -o -name 'Tabs_*' \) \
+             -printf '%T@ %p\0' 2>/dev/null | sort -z -rn | cut -z -d' ' -f2-)
+
+  if command -v sqlite3 >/dev/null 2>&1; then
+    for h in "$HOME_"/.config/google-chrome/*/History "$HOME_"/.config/chromium/*/History; do
+      [ -f "$h" ] || continue
+      tmp=$(mktemp)
+      if cp -f "$h" "$tmp" 2>/dev/null; then
+        u=$(sqlite3 "$tmp" \
+          "SELECT url FROM urls WHERE url LIKE '%$q%' ORDER BY last_visit_time DESC LIMIT 1;" \
+          2>/dev/null || true)
+        rm -f "$tmp"
+        if [ -n "$u" ]; then printf '%s' "$u"; return 0; fi
+      else
+        rm -f "$tmp"
+      fi
+    done
+  fi
+  return 0
+}
+
+setup() {
+  select_wan
+  if ! ip netns list | grep -qw "$NS"; then
+    while ip rule del from "$SUBNET" lookup main 2>/dev/null; do :; done
+    ip netns add "$NS"
+    ip link add veth-host type veth peer name veth-max
+    ip link set veth-max netns "$NS"
+    ip addr add "$HOST_IP/24" dev veth-host
+    ip link set veth-host up
+    ip netns exec "$NS" ip link set lo up
+    ip netns exec "$NS" ip addr add "$NS_IP/24" dev veth-max
+    ip netns exec "$NS" ip link set veth-max up
+    ip netns exec "$NS" ip route add default via "$HOST_IP"
+    ip netns exec "$NS" sysctl -q -w net.ipv6.conf.all.disable_ipv6=1 \
+      net.ipv6.conf.default.disable_ipv6=1
+    mkdir -p "/etc/netns/$NS"
+    printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "/etc/netns/$NS/resolv.conf"
+    log "netns $NS создан"
+  fi
+  sysctl -q -w net.ipv4.ip_forward=1
+  [ -n "$WAN_SRC" ] || { log "не найден IPv4-адрес физического интерфейса $WAN"; return 1; }
+  [ -n "$WAN_NET" ] || { log "не найдена connected-сеть интерфейса $WAN"; return 1; }
+
+  # Never consult the main table for Chrome traffic: Amnezia/VPN clients
+  # commonly replace its default route. Use a dedicated table pinned to WAN.
+  while ip rule del from "$SUBNET" lookup "$ROUTE_TABLE" 2>/dev/null; do :; done
+  ip route flush table "$ROUTE_TABLE" 2>/dev/null || true
+  ip route replace "$WAN_NET" dev "$WAN" src "$WAN_SRC" table "$ROUTE_TABLE"
+  ip route replace "$SUBNET" dev veth-host scope link table "$ROUTE_TABLE"
+  if [ -n "$WAN_GW" ]; then
+    ip route replace default via "$WAN_GW" dev "$WAN" src "$WAN_SRC" table "$ROUTE_TABLE"
+  else
+    ip route replace default dev "$WAN" src "$WAN_SRC" table "$ROUTE_TABLE"
+  fi
+  while ip rule del from "$SUBNET" lookup main 2>/dev/null; do :; done
+  if ! ip rule list | grep -qF "from $SUBNET lookup $ROUTE_TABLE"; then
+    ip rule add from "$SUBNET" lookup "$ROUTE_TABLE" priority "$PRIO"
+  fi
+  ip route flush cache 2>/dev/null || true
+  iptables -t nat -C POSTROUTING -s "$SUBNET" -o "$WAN" -j MASQUERADE 2>/dev/null \
+    || iptables -t nat -A POSTROUTING -s "$SUBNET" -o "$WAN" -j MASQUERADE
+  iptables -C FORWARD -d "$SUBNET" -j ACCEPT 2>/dev/null \
+    || iptables -I FORWARD 1 -d "$SUBNET" -j ACCEPT
+  # Fail closed if a VPN or another policy changes the route after startup.
+  # iptables-nft does not allow multiple --out-interface predicates in one
+  # rule, so use a dedicated allowlist chain instead.
+  while iptables -D FORWARD -s "$SUBNET" -j ACCEPT 2>/dev/null; do :; done
+  iptables -N "$FWD_CHAIN" 2>/dev/null || true
+  iptables -F "$FWD_CHAIN"
+  for allowed_wan in "${WAN_CANDIDATES[@]}"; do
+    iptables -A "$FWD_CHAIN" -o "$allowed_wan" -j ACCEPT
+  done
+  iptables -A "$FWD_CHAIN" -j REJECT
+  iptables -C FORWARD -s "$SUBNET" -j "$FWD_CHAIN" 2>/dev/null \
+    || iptables -I FORWARD 1 -s "$SUBNET" -j "$FWD_CHAIN"
+}
+
+teardown() {
+  while ip rule del from "$SUBNET" lookup "$ROUTE_TABLE" 2>/dev/null; do :; done
+  ip route flush table "$ROUTE_TABLE" 2>/dev/null || true
+  iptables -t nat -D POSTROUTING -s "$SUBNET" -o "$WAN" -j MASQUERADE 2>/dev/null || true
+  while iptables -D FORWARD -s "$SUBNET" -j ACCEPT 2>/dev/null; do :; done
+  iptables -D FORWARD -d "$SUBNET" -j ACCEPT 2>/dev/null || true
+  iptables -D FORWARD -s "$SUBNET" -j "$FWD_CHAIN" 2>/dev/null || true
+  iptables -F "$FWD_CHAIN" 2>/dev/null || true
+  iptables -X "$FWD_CHAIN" 2>/dev/null || true
+  ip netns del "$NS" 2>/dev/null || true
+  ip link del veth-host 2>/dev/null || true
+  if [ "$EPHEMERAL" = 1 ] && [ -n "${PROFILE:-}" ] && [ -d "$PROFILE" ]; then
+    rm -rf "$PROFILE"
+  fi
+  log "netns $NS уничтожен"
+}
+
+cleanup() {
+  rc=$?
+  trap - EXIT INT TERM
+  flock -x 9
+  if ip netns list | grep -qw "$NS" \
+     && ! ip netns pids "$NS" 2>/dev/null | grep -q .; then
+    teardown
+  fi
+  flock -u 9
+  exit "$rc"
+}
+
+if [ "$KILL" = 1 ]; then
+  exec 9>"$LOCK"
+  flock -x 9
+  if ! ip netns list | grep -qw "$NS"; then
+    log "изолированный Chrome не запущен"
+    exit 0
+  fi
+  pids="$(ip netns pids "$NS" 2>/dev/null || true)"
+  if [ -n "$pids" ]; then
+    echo "$pids" | xargs -r kill 2>/dev/null || true
+    for _ in $(seq 1 20); do
+      sleep 0.25
+      [ -z "$(ip netns pids "$NS" 2>/dev/null)" ] && break
+    done
+    pids="$(ip netns pids "$NS" 2>/dev/null || true)"
+    [ -n "$pids" ] && { echo "$pids" | xargs -r kill -9 2>/dev/null || true; sleep 0.3; }
+  fi
+  teardown
+  flock -u 9
+  exit 0
+fi
+
+exec 9>"$LOCK"
+trap cleanup EXIT INT TERM
+
+flock -x 9
+setup
+flock -u 9
+
+# Fail closed if policy routing does not resolve through the physical WAN.
+# This prevents accidental fallback into tun/wg/awg interfaces added by VPNs.
+ROUTE_CHECK="$(ip -4 route show table "$ROUTE_TABLE" default 2>/dev/null || true)"
+case "$ROUTE_CHECK" in
+  *" dev $WAN "*|*" dev $WAN src "*) ;;
+  *)
+    log "маршрут Chrome не подтверждён через $WAN: $ROUTE_CHECK"
+    teardown
+    exit 1
+    ;;
+esac
+
+if [ "$EPHEMERAL" = 1 ]; then
+  PROFILE="$(mktemp -d /tmp/chrome-max.XXXXXXXX)"
+  chown "$NAME" "$PROFILE"
+else
+  PROFILE="$PROFILE_BASE"
+fi
+
+WD="$(uenv WAYLAND_DISPLAY)"; WD="${WD:-wayland-0}"
+XD="$(uenv DISPLAY)"; XD="${XD:-:0}"
+DB="$(uenv DBUS_SESSION_BUS_ADDRESS)"; DB="${DB:-unix:path=/run/user/$UID_/bus}"
+
+have_url=0
+for a in "${URLS[@]}" "${CHROME_ARGS[@]}"; do
+  case "$a" in http://*|https://*) have_url=1 ;; esac
+done
+if [ "$have_url" -eq 0 ] && [ -n "$TAB_PATTERN" ]; then
+  found="$(find_tab_url "$TAB_PATTERN")"
+  if [ -n "$found" ]; then
+    URLS+=("$found")
+    log "найдена вкладка: $found"
+  else
+    URLS+=("https://web.max.ru/")
+    log "вкладка не найдена, открываю https://web.max.ru/"
+  fi
+fi
+
+log "запуск Chrome в $NS (RAM: max 1G, swap 0)"
+find_browser
+ip netns exec "$NS" systemd-run --scope --quiet --collect \
+  --unit="chrome-max-$$" \
+  -p MemoryMax=1G -p MemorySwapMax=0 \
+  runuser -u "$NAME" -- env \
+  HOME="$HOME_" USER="$NAME" LOGNAME="$NAME" \
+  XDG_RUNTIME_DIR="/run/user/$UID_" XDG_SESSION_TYPE="$(uenv XDG_SESSION_TYPE)" \
+  DBUS_SESSION_BUS_ADDRESS="$DB" WAYLAND_DISPLAY="$WD" DISPLAY="$XD" \
+  "$CHROME" --user-data-dir="$PROFILE" --class=chrome-max \
+  --disable-background-mode "${URLS[@]}" "${CHROME_ARGS[@]}"
