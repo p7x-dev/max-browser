@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Chrome Max
+Comment=Открыть браузер с обходом VPN
+Exec=sudo -E max-browser
+Terminal=true
+Categories=Network;WebBrowser;

@@ -23,6 +23,10 @@ ROUTE_TABLE=51821
 # Keep this rule ahead of VPN policy rules. Priority 0 is reserved for local.
 PRIO=5
 FWD_CHAIN=CHROME_MAX_EGRESS
+ZAPRET_MARK=0x40000000
+ZAPRET_ACTIVE=0
+ZAPRET_BYPASS=0
+ZAPRET_DETECTED=()
 CHROME="${CHROME:-}"
 LOCK=/run/chrome-max.lock
 
@@ -30,6 +34,7 @@ NAME="${SUDO_USER:-$(id -un)}"
 UID_="$(id -u "$NAME")"
 HOME_="$(getent passwd "$NAME" | cut -d: -f6)"
 PROFILE_BASE="$HOME_/.config/chrome-max"
+CONFIG_FILE="$PROFILE_BASE/config"
 
 log() { printf '[chrome-max] %s\n' "$*" >&2; }
 
@@ -152,13 +157,14 @@ GOV_NAMES=()
 GOV_EXECS=()
 LAUNCH_IDX=()
 APP_PIDS=()
+STATUS_REFRESH_PID=""
 
 # Ключевые слова гос-приложений РФ: имя .desktop-файла / Exec / Name (в нижнем регистре).
 GOV_KEYWORDS=(max госуслуг gosuslug rustore мойофис myoffice сферум sferum "vk мессенджер" "vk messenger")
 
 is_vpn_device() {
   case "$1" in
-    tun*|tap*|wg*|awg*|amn*|ppp*|ipsec*|amnezia*|vpn*|tailscale*|zt*|nordlynx*|mullvad*)
+    tun*|utun*|tap*|wg*|wireguard*|awg*|amn*|wintun*|ppp*|ipsec*|amnezia*|openvpn*|vpn*|tailscale*|zt*|zerotier*|nordlynx*|mullvad*)
       return 0
       ;;
     *)
@@ -181,6 +187,57 @@ detect_vpn_devices() {
   else
     log "VPN-интерфейсы по именам не обнаружены"
   fi
+}
+
+detect_zapret() {
+  ZAPRET_ACTIVE=0
+  ZAPRET_DETECTED=()
+  local service proc ruleset ruleset_lc cfg mark
+  for service in zapret zapret2; do
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$service" 2>/dev/null; then
+      ZAPRET_ACTIVE=1; ZAPRET_DETECTED+=("systemd:$service")
+    fi
+  done
+  for proc in nfqws nfqws2 tpws winws winws2; do
+    if pgrep -x "$proc" >/dev/null 2>&1; then ZAPRET_ACTIVE=1; ZAPRET_DETECTED+=("process:$proc"); fi
+  done
+  ruleset="$(iptables-save -t mangle 2>/dev/null || true)"
+  ruleset_lc="$(printf '%s' "$ruleset" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$ruleset_lc" == *zapret* || "$ruleset_lc" == *nfqws* ]]; then
+    ZAPRET_ACTIVE=1; ZAPRET_DETECTED+=("iptables-zapret-rules")
+  fi
+  if command -v nft >/dev/null 2>&1; then
+    ruleset="$(nft list ruleset 2>/dev/null || true)"
+    ruleset_lc="$(printf '%s' "$ruleset" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$ruleset_lc" == *zapret* || "$ruleset_lc" == *nfqws* ]]; then ZAPRET_ACTIVE=1; ZAPRET_DETECTED+=("nft-zapret-rules"); fi
+  fi
+  for cfg in /opt/zapret/config /opt/zapret2/config /etc/zapret/config /etc/zapret2/config; do
+    [ -r "$cfg" ] || continue
+    mark=$(sed -n 's/^[[:space:]]*DESYNC_MARK=//p' "$cfg" | head -n1 | cut -d'#' -f1 | tr -d "\"'[:space:]")
+    if [ -n "$mark" ]; then ZAPRET_MARK="$mark"; break; fi
+  done
+}
+
+zapret_bypass_add() {
+  [ "$ZAPRET_ACTIVE" = 1 ] || return 0
+  local mask="$ZAPRET_MARK/$ZAPRET_MARK"
+  # zapret/nfqws and zapret2/nfqws2 honor the DESYNC mark. Tag only
+  # Chrome Max connections before their FORWARD/POSTROUTING NFQUEUE hooks.
+  iptables -t mangle -C FORWARD -s "$SUBNET" -j MARK --set-xmark "$mask" 2>/dev/null || \
+    iptables -t mangle -I FORWARD 1 -s "$SUBNET" -j MARK --set-xmark "$mask"
+  iptables -t mangle -C FORWARD -s "$SUBNET" -j CONNMARK --set-xmark "$mask" 2>/dev/null || \
+    iptables -t mangle -I FORWARD 1 -s "$SUBNET" -j CONNMARK --set-xmark "$mask"
+  iptables -t mangle -C PREROUTING -d "$SUBNET" -m connmark --mark "$mask" -j MARK --set-xmark "$mask" 2>/dev/null || \
+    iptables -t mangle -I PREROUTING 1 -d "$SUBNET" -m connmark --mark "$mask" -j MARK --set-xmark "$mask"
+  ZAPRET_BYPASS=1
+  log "zapret обход включён для $SUBNET (DESYNC_MARK=$ZAPRET_MARK; найдено: ${ZAPRET_DETECTED[*]})"
+}
+
+zapret_bypass_remove() {
+  local mask="$ZAPRET_MARK/$ZAPRET_MARK"
+  while iptables -t mangle -D FORWARD -s "$SUBNET" -j MARK --set-xmark "$mask" 2>/dev/null; do :; done
+  while iptables -t mangle -D FORWARD -s "$SUBNET" -j CONNMARK --set-xmark "$mask" 2>/dev/null; do :; done
+  while iptables -t mangle -D PREROUTING -d "$SUBNET" -m connmark --mark "$mask" -j MARK --set-xmark "$mask" 2>/dev/null; do :; done
 }
 
 read_wan_details() {
@@ -674,8 +731,94 @@ find_tab_url() {
   return 0
 }
 
+set_profile_path() {
+  if [ "$EPHEMERAL" = 1 ]; then
+    PROFILE="$(mktemp -d /tmp/chrome-max.XXXXXXXX)"
+  else
+    PROFILE="$PROFILE_BASE/profiles/$PROFILE_NAME"
+    mkdir -p "$PROFILE"
+  fi
+  chown "$NAME" "$PROFILE" 2>/dev/null || true
+}
+
+save_configuration() {
+  [ "$SAVE_CONFIG" = 1 ] || return 0
+  mkdir -p "$PROFILE_BASE"
+  chmod 700 "$PROFILE_BASE"
+  {
+    printf 'WAN=%s\n' "$WAN"
+    printf 'PROFILE_NAME=%s\n' "$PROFILE_NAME"
+    printf 'STRATEGY=%s\n' "$STRATEGY_NAME"
+    printf 'STRATEGY_SCRIPT=%s\n' "$STRATEGY_SCRIPT"
+    printf 'DOMAINS_FILE=%s\n' "$DOMAIN_FILE"
+  } > "$CONFIG_FILE"
+  chown "$NAME" "$CONFIG_FILE" 2>/dev/null || true
+  chmod 600 "$CONFIG_FILE"
+  log "настройки сохранены: $CONFIG_FILE"
+}
+
+record_recent_urls() {
+  local url recent_file="$PROFILE_BASE/recent-urls"
+  mkdir -p "$PROFILE_BASE"
+  for url in "${URLS[@]}"; do
+    case "$url" in http://*|https://*) printf '%s\n' "$url" ;; esac
+  done >> "$recent_file"
+  if [ -f "$recent_file" ]; then tail -n 100 "$recent_file" > "$recent_file.tmp" && mv "$recent_file.tmp" "$recent_file"; fi
+  chown "$NAME" "$recent_file" 2>/dev/null || true
+}
+
+html_escape() { sed -e 's/\&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'; }
+
+generate_status_page() {
+  local page="$PROFILE_BASE/status.html" i name ip gw kind state route_status
+  detect_zapret
+  if [ "$OS_TYPE" = linux ]; then detect_all_networks; else detect_all_networks_macos; fi
+  mkdir -p "$PROFILE_BASE"
+  {
+    cat <<'HTML'
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="15"><title>Состояние сети — Chrome Max</title>
+<style>body{font:16px system-ui,sans-serif;background:#101722;color:#e8eef5;margin:2rem}h1{font-size:1.6rem}small{color:#aab8c7}.card{background:#1b2735;border:1px solid #334456;border-radius:12px;padding:1rem;margin:1rem 0}table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:.65rem;border-bottom:1px solid #334456}th{color:#aab8c7}.vpn{color:#ffbd69}.ok{color:#8ee0ad}.bad{color:#ff8e8e}</style></head><body>
+<h1>Состояние сети</h1><small>Chrome Max · обновление каждые 15 секунд · система:
+HTML
+    printf '%s' "$DISTRO_NAME" | html_escape
+    printf '</small><section class="card"><table><thead><tr><th>Интерфейс</th><th>Тип</th><th>IPv4</th><th>Шлюз</th><th>Состояние</th></tr></thead><tbody>'
+    for i in "${!NET_IF[@]}"; do
+      name="${NET_IF[$i]}"; ip="${NET_IP[$i]:-—}"; gw="${NET_GW[$i]:-—}"
+      state="${NET_DESC[$i]#*; }"; state="${state%%;*}"
+      [ "${NET_OK[$i]}" = 1 ] && state="$state; доступен для WAN"
+      if { [ "$OS_TYPE" = linux ] && is_vpn_device "$name"; } || { [ "$OS_TYPE" = macos ] && is_vpn_device_macos "$name"; }; then kind='VPN'; else kind='Физический / другой'; fi
+      printf '<tr><td>%s</td><td class="%s">%s</td><td>%s</td><td>%s</td><td>%s</td></tr>' "$(printf '%s' "$name"|html_escape)" "$( [ "$kind" = VPN ] && printf vpn || printf ok )" "$(printf '%s' "$kind"|html_escape)" "$(printf '%s' "$ip"|html_escape)" "$(printf '%s' "$gw"|html_escape)" "$(printf '%s' "$state"|html_escape)"
+    done
+    printf '</tbody></table></section><section class="card"><h2>Маршрутизация Chrome Max</h2><p>'
+    if [ "$OS_TYPE" = linux ]; then
+      route_status="$(ip -4 route show table "$ROUTE_TABLE" default 2>/dev/null || true)"
+      if [ -n "$route_status" ] && [[ "$route_status" == *" dev $WAN "* ]]; then printf '<span class="ok">Изоляция активна: default route закреплён за %s.</span>' "$(printf '%s' "$WAN"|html_escape)"; else printf '<span class="bad">Маршрут не подтверждён через физический интерфейс.</span>'; fi
+      printf '</p><pre>%s</pre><p>Стратегия: %s (%s). VPN-интерфейсы не входят в allowlist выхода.</p>' "$(printf '%s' "$route_status"|html_escape)" "$(printf '%s' "$STRATEGY_NAME"|html_escape)" "$(printf '%s' "$STRATEGY_MODE"|html_escape)"
+    else
+      printf '<span class="ok">macOS: host-routes для выбранных доменов через %s.</span>' "$(printf '%s' "$WAN"|html_escape)"
+      printf '</p><pre>%s</pre>' "$(cat "$MAC_STATE" 2>/dev/null|html_escape)"
+    fi
+    printf '</section><section class="card"><h2>Zapret / zapret2</h2><p>'
+    if [ "$ZAPRET_ACTIVE" = 1 ]; then
+      if [ "$ZAPRET_BYPASS" = 1 ]; then
+        printf '<span class="ok">Обнаружен: %s. Для трафика Chrome Max установлен обходной mark %s.</span>' "$(printf '%s' "${ZAPRET_DETECTED[*]}"|html_escape)" "$(printf '%s' "$ZAPRET_MARK"|html_escape)"
+      else
+        printf '<span class="bad">Обнаружен, но для этой платформы обходной mark не настроен.</span>'
+      fi
+    else
+      printf 'Активный zapret / zapret2 не обнаружен.'
+    fi
+    printf '</p></section><small>Источник данных: локальная система. Страница хранится в профиле Chrome Max.</small></body></html>\n'
+  } > "$page"
+  chown "$NAME" "$page" 2>/dev/null || true
+  chmod 644 "$page"
+  URLS=("file://${page// /%20}")
+  log "страница статуса открывается в браузере: $page"
+}
+
 setup() {
   select_wan
+  detect_zapret
   if ! ip netns list | grep -qw "$NS"; then
     while ip rule del from "$SUBNET" lookup main 2>/dev/null; do :; done
     ip netns add "$NS"
@@ -715,6 +858,7 @@ setup() {
   ip route flush cache 2>/dev/null || true
   iptables -t nat -C POSTROUTING -s "$SUBNET" -o "$WAN" -j MASQUERADE 2>/dev/null \
     || iptables -t nat -A POSTROUTING -s "$SUBNET" -o "$WAN" -j MASQUERADE
+  zapret_bypass_add
   iptables -C FORWARD -d "$SUBNET" -j ACCEPT 2>/dev/null \
     || iptables -I FORWARD 1 -d "$SUBNET" -j ACCEPT
   # Fail closed if a VPN or another policy changes the route after startup.
@@ -723,15 +867,28 @@ setup() {
   while iptables -D FORWARD -s "$SUBNET" -j ACCEPT 2>/dev/null; do :; done
   iptables -N "$FWD_CHAIN" 2>/dev/null || true
   iptables -F "$FWD_CHAIN"
-  for allowed_wan in "${WAN_CANDIDATES[@]}"; do
-    iptables -A "$FWD_CHAIN" -o "$allowed_wan" -j ACCEPT
-  done
+  if [ "$STRATEGY_MODE" = services ]; then
+    for dns_ip in 1.1.1.1 8.8.8.8; do
+      for proto in udp tcp; do iptables -A "$FWD_CHAIN" -o "$WAN" -p "$proto" -d "$dns_ip" --dport 53 -j ACCEPT; done
+    done
+    for domain in "${GOV_DOMAINS[@]}"; do
+      while IFS= read -r domain_ip; do
+        [ -n "$domain_ip" ] || continue
+        iptables -A "$FWD_CHAIN" -o "$WAN" -d "$domain_ip" -j ACCEPT
+      done < <(getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1}' | sort -u)
+    done
+  else
+    for allowed_wan in "${WAN_CANDIDATES[@]}"; do
+      iptables -A "$FWD_CHAIN" -o "$allowed_wan" -j ACCEPT
+    done
+  fi
   iptables -A "$FWD_CHAIN" -j REJECT
   iptables -C FORWARD -s "$SUBNET" -j "$FWD_CHAIN" 2>/dev/null \
     || iptables -I FORWARD 1 -s "$SUBNET" -j "$FWD_CHAIN"
 }
 
 teardown() {
+  zapret_bypass_remove
   while ip rule del from "$SUBNET" lookup "$ROUTE_TABLE" 2>/dev/null; do :; done
   ip route flush table "$ROUTE_TABLE" 2>/dev/null || true
   iptables -t nat -D POSTROUTING -s "$SUBNET" -o "$WAN" -j MASQUERADE 2>/dev/null || true
@@ -751,6 +908,7 @@ teardown() {
 cleanup() {
   rc=$?
   trap - EXIT INT TERM
+  if [ -n "$STATUS_REFRESH_PID" ]; then kill "$STATUS_REFRESH_PID" 2>/dev/null || true; wait "$STATUS_REFRESH_PID" 2>/dev/null || true; fi
   flock -x 9
   if ip netns list | grep -qw "$NS" \
      && ! ip netns pids "$NS" 2>/dev/null | grep -q .; then
@@ -781,11 +939,29 @@ usage() {
 }
 
 # ---- разбор аргументов -------------------------------------------------------
+GOV_DOMAINS=(max.ru web.max.ru gosuslugi.ru esia.gosuslugi.ru lk.gosuslugi.ru rustore.ru myoffice.ru myoffice.com sferum.ru)
 EPHEMERAL=0
 KILL=0
 TAB_PATTERN=""
 URLS=()
 CHROME_ARGS=()
+DIAGNOSE=0
+CHECK_SERVICES=0
+PROFILE_NAME="default"
+SAVE_CONFIG=0
+RECENT_ONLY=0
+STATUS_ONLY=0
+STRATEGY="auto"
+STRATEGY_NAME=""
+STRATEGY_MODE=""
+CREATE_STRATEGY=""
+CREATE_STRATEGY_MODE="services"
+STRATEGY_DOMAINS=()
+LIST_STRATEGIES=0
+DELETE_STRATEGY=""
+STRATEGY_SCRIPT=""
+DOMAINS_FILE_EXPLICIT=0
+DOMAIN_FILE="$PROFILE_BASE/domains"
 TUI=0
 NO_TUI=0
 LIST_ONLY=0
@@ -796,6 +972,21 @@ while [ "$#" -gt 0 ]; do
     --ephemeral) EPHEMERAL=1; shift ;;
     --kill) KILL=1; shift ;;
     --list) LIST_ONLY=1; shift ;;
+    --diagnose) DIAGNOSE=1; shift ;;
+    --check-services) CHECK_SERVICES=1; shift ;;
+    --profile-name) PROFILE_NAME="${2:?--profile-name требует имя}"; shift 2 ;;
+    --save-config) SAVE_CONFIG=1; shift ;;
+    --recent) RECENT_ONLY=1; shift ;;
+    --status) STATUS_ONLY=1; shift ;;
+    --strategy) STRATEGY="${2:?--strategy требует strict или services}"; shift 2 ;;
+    --create-strategy) CREATE_STRATEGY="${2:?--create-strategy требует имя}"; shift 2 ;;
+    --strategy-mode) CREATE_STRATEGY_MODE="${2:?--strategy-mode требует strict или services}"; shift 2 ;;
+    --domain) STRATEGY_DOMAINS+=("${2:?--domain требует домен}"); shift 2 ;;
+    --wan) WAN="${2:?--wan требует имя интерфейса}"; shift 2 ;;
+    --strategy-script) STRATEGY_SCRIPT="${2:?--strategy-script требует путь}"; shift 2 ;;
+    --domains-file) DOMAIN_FILE="${2:?--domains-file требует путь}"; DOMAINS_FILE_EXPLICIT=1; shift 2 ;;
+    --list-strategies) LIST_STRATEGIES=1; shift ;;
+    --delete-strategy) DELETE_STRATEGY="${2:?--delete-strategy требует имя}"; shift 2 ;;
     --no-tui) NO_TUI=1; TUI=0; shift ;;
     -h|--help) usage 0 ;;
     --tab) TAB_PATTERN="${2:?--tab требует подстроку URL}"; shift 2 ;;
@@ -805,14 +996,39 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+# Read only known scalar keys; never source a config file as shell code.
+if [ -r "$CONFIG_FILE" ]; then
+  while IFS='=' read -r key value; do
+    case "$key" in
+      WAN) [ -n "$WAN" ] || WAN="$value" ;;
+      PROFILE_NAME) [ "$PROFILE_NAME" = default ] && PROFILE_NAME="$value" ;;
+      STRATEGY) [ "$STRATEGY" = auto ] && STRATEGY="$value" ;;
+      STRATEGY_SCRIPT) [ -n "$STRATEGY_SCRIPT" ] || STRATEGY_SCRIPT="$value" ;;
+      DOMAINS_FILE) [ "$DOMAINS_FILE_EXPLICIT" = 1 ] || DOMAIN_FILE="$value" ;;
+    esac
+  done < "$CONFIG_FILE"
+fi
+case "$DOMAIN_FILE" in /*) ;; *) DOMAIN_FILE="$PWD/$DOMAIN_FILE" ;; esac
+if [ -n "$STRATEGY_SCRIPT" ]; then case "$STRATEGY_SCRIPT" in /*) ;; *) STRATEGY_SCRIPT="$PWD/$STRATEGY_SCRIPT" ;; esac; fi
+if [ "$DOMAINS_FILE_EXPLICIT" = 1 ] && [ ! -r "$DOMAIN_FILE" ]; then
+  log "не читается файл доменов: $DOMAIN_FILE"; exit 2
+fi
+if [ -r "$DOMAIN_FILE" ]; then
+  [ "$DOMAINS_FILE_EXPLICIT" = 0 ] || GOV_DOMAINS=()
+  while IFS= read -r domain; do
+    domain="${domain%%#*}"; domain="${domain//[[:space:]]/}"
+    [[ "$domain" =~ ^([A-Za-z0-9-]+\.)+[A-Za-z]{2,}$ ]] && GOV_DOMAINS+=("$domain")
+  done < "$DOMAIN_FILE"
+fi
+
+STRATEGY_DIR="$PROFILE_BASE/strategies"
+
 # ---- macOS: best-effort обход VPN для доменов гос-сервисов -------------------
 MAC_STATE=/var/run/chrome-max-macos.state
 MAC_ROUTE_IPS=()
-GOV_DOMAINS=(max.ru web.max.ru gosuslugi.ru esia.gosuslugi.ru lk.gosuslugi.ru rustore.ru myoffice.ru myoffice.com sferum.ru)
-
 is_vpn_device_macos() {
   case "$1" in
-    utun*|tun*|tap*|ppp*|ipsec*|gif*|stf*) return 0 ;;
+    utun*|tun*|tap*|wg*|awg*|amn*|ppp*|ipsec*|amnezia*|vpn*|tailscale*|zt*|nordlynx*|mullvad*|wintun*|gif*|stf*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -989,8 +1205,17 @@ teardown_macos() {
 cleanup_macos() {
   local rc=$?
   trap - EXIT INT TERM
+  if [ -n "$STATUS_REFRESH_PID" ]; then kill "$STATUS_REFRESH_PID" 2>/dev/null || true; wait "$STATUS_REFRESH_PID" 2>/dev/null || true; fi
   teardown_macos
   exit "$rc"
+}
+
+start_status_refresh() {
+  [ "$STATUS_ONLY" = 1 ] || return 0
+  (
+    while sleep 15; do generate_status_page >/dev/null 2>&1; done
+  ) &
+  STATUS_REFRESH_PID=$!
 }
 
 # ---- --list: показать найденное и выйти --------------------------------------
@@ -1039,6 +1264,190 @@ detect_platform
 require_supported_platform || exit 1
 log "система: $DISTRO_NAME ($DISTRO_ID)"
 
+if [ "$LIST_STRATEGIES" = 1 ]; then
+  printf 'Встроенные стратегии:\n  strict    весь трафик браузера через физическую сеть (Linux)\n  services  только домены из списка и DNS\n'
+  if [ -d "$STRATEGY_DIR" ]; then
+    printf 'Пользовательские стратегии:\n'
+    for strategy_file in "$STRATEGY_DIR"/*.conf; do
+      [ -f "$strategy_file" ] || continue
+      printf '  %s\n' "$(basename "$strategy_file" .conf)"
+    done
+  fi
+  exit 0
+fi
+
+if [ -n "$DELETE_STRATEGY" ]; then
+  [[ "$DELETE_STRATEGY" =~ ^[A-Za-z0-9._-]+$ ]] || { log 'недопустимое имя стратегии'; exit 2; }
+  rm -f "$STRATEGY_DIR/$DELETE_STRATEGY.conf" "$STRATEGY_DIR/$DELETE_STRATEGY.domains"
+  if [ -r "$CONFIG_FILE" ]; then
+    config_tmp="$CONFIG_FILE.tmp"
+    while IFS= read -r config_line; do
+      case "$config_line" in "STRATEGY=$DELETE_STRATEGY") printf 'STRATEGY=strict\n' ;; *) printf '%s\n' "$config_line" ;; esac
+    done < "$CONFIG_FILE" > "$config_tmp"
+    mv "$config_tmp" "$CONFIG_FILE"
+    chown "$NAME" "$CONFIG_FILE" 2>/dev/null || true
+    chmod 600 "$CONFIG_FILE"
+  fi
+  printf 'Удалена пользовательская стратегия %s (если она существовала).\n' "$DELETE_STRATEGY"
+  exit 0
+fi
+
+if [ -n "$CREATE_STRATEGY" ]; then
+  [[ "$CREATE_STRATEGY" =~ ^[A-Za-z0-9._-]+$ ]] || { log 'недопустимое имя стратегии'; exit 2; }
+  CREATE_STRATEGY_MODE="$(lower "$CREATE_STRATEGY_MODE")"
+  case "$CREATE_STRATEGY_MODE" in strict|services) ;; *) log 'режим стратегии должен быть strict или services'; exit 2 ;; esac
+  for domain in "${STRATEGY_DOMAINS[@]}"; do
+    [[ "$domain" =~ ^([A-Za-z0-9-]+\.)+[A-Za-z]{2,}$ ]] || { log "недопустимый домен: $domain"; exit 2; }
+  done
+  if [ "$CREATE_STRATEGY_MODE" = services ] && [ "${#STRATEGY_DOMAINS[@]}" -eq 0 ]; then
+    log 'для services-стратегии укажи хотя бы один --domain'; exit 2
+  fi
+  mkdir -p "$STRATEGY_DIR"
+  printf 'MODE=%s\nWAN=%s\n' "$CREATE_STRATEGY_MODE" "$WAN" > "$STRATEGY_DIR/$CREATE_STRATEGY.conf"
+  printf '%s\n' "${STRATEGY_DOMAINS[@]}" > "$STRATEGY_DIR/$CREATE_STRATEGY.domains"
+  chown "$NAME" "$STRATEGY_DIR/$CREATE_STRATEGY.conf" "$STRATEGY_DIR/$CREATE_STRATEGY.domains" 2>/dev/null || true
+  chmod 600 "$STRATEGY_DIR/$CREATE_STRATEGY.conf" "$STRATEGY_DIR/$CREATE_STRATEGY.domains"
+  printf 'Создана стратегия %s (%s): %s\n' "$CREATE_STRATEGY" "$CREATE_STRATEGY_MODE" "$STRATEGY_DIR/$CREATE_STRATEGY.conf"
+  exit 0
+fi
+
+if [ -n "$STRATEGY_SCRIPT" ] && [ "$KILL" = 0 ]; then
+  STRATEGY=auto
+  [ -x "$STRATEGY_SCRIPT" ] || { log "strategy script must be executable: $STRATEGY_SCRIPT"; exit 2; }
+  if [ "$(id -u)" = 0 ] && [ "$NAME" = root ]; then
+    log 'strategy script не будет запускаться от root; вызови лаунчер через sudo из пользовательской сессии'
+    exit 2
+  fi
+  if [ "$(id -u)" = 0 ] && [ "$NAME" != root ]; then
+    if [ "$OS_TYPE" = linux ]; then
+      plugin_output="$(runuser -u "$NAME" -- env MAXBROWSER_PLATFORM="$OS_TYPE" MAXBROWSER_DOMAINS_FILE="$DOMAIN_FILE" MAXBROWSER_WAN="$WAN" "$STRATEGY_SCRIPT" "$DOMAIN_FILE")" || { log 'strategy script завершился с ошибкой'; exit 2; }
+    else
+      plugin_output="$(sudo -u "$NAME" env MAXBROWSER_PLATFORM="$OS_TYPE" MAXBROWSER_DOMAINS_FILE="$DOMAIN_FILE" MAXBROWSER_WAN="$WAN" "$STRATEGY_SCRIPT" "$DOMAIN_FILE")" || { log 'strategy script завершился с ошибкой'; exit 2; }
+    fi
+  else
+    plugin_output="$(env MAXBROWSER_PLATFORM="$OS_TYPE" MAXBROWSER_DOMAINS_FILE="$DOMAIN_FILE" MAXBROWSER_WAN="$WAN" "$STRATEGY_SCRIPT" "$DOMAIN_FILE")" || { log 'strategy script завершился с ошибкой'; exit 2; }
+  fi
+  plugin_domains=()
+  plugin_mode=0
+  while IFS='=' read -r key value; do
+    value="${value%$'\r'}"
+    case "$key" in
+      MODE) STRATEGY="$value"; plugin_mode=1 ;;
+      WAN) [ -n "$WAN" ] || WAN="$value" ;;
+      DOMAIN) plugin_domains+=("$value") ;;
+    esac
+  done <<< "$plugin_output"
+  [ "$plugin_mode" = 1 ] || { log 'strategy script обязан вывести MODE=strict или MODE=services'; exit 2; }
+  for domain in "${plugin_domains[@]}"; do
+    [[ "$domain" =~ ^([A-Za-z0-9-]+\.)+[A-Za-z]{2,}$ ]] || { log "strategy script вернул недопустимый домен: $domain"; exit 2; }
+    GOV_DOMAINS+=("$domain")
+  done
+fi
+
+if [ "$OS_TYPE" = linux ] && [ "$TUI" = 1 ] && [ "$STRATEGY" = auto ] && [ -z "$STRATEGY_SCRIPT" ] && [ "$KILL" = 0 ]; then
+  printf '[chrome-max] стратегии маршрутизации:\n  1) strict — весь трафик браузера напрямую через физическую сеть\n  2) services — только настроенные домены и DNS, остальное блокируется\n' >&2
+  custom_names=()
+  if [ -d "$STRATEGY_DIR" ]; then
+    for strategy_file in "$STRATEGY_DIR"/*.conf; do
+      [ -f "$strategy_file" ] || continue
+      custom_names+=("$(basename "$strategy_file" .conf)")
+    done
+    IFS=$'\n' custom_names=( $(printf '%s\n' "${custom_names[@]}" | sort) ); unset IFS
+  fi
+  for i in "${!custom_names[@]}"; do printf '  %d) %s (custom)\n' "$((i + 3))" "${custom_names[$i]}" >&2; done
+  printf 'Выбор [1]: ' >&2
+  read -r strategy_choice || strategy_choice=''
+  case "$strategy_choice" in
+    2) STRATEGY=services ;;
+    *[!0-9]*|'') STRATEGY=strict ;;
+    *) if [ "$strategy_choice" -ge 3 ] && [ "$strategy_choice" -le "$(( ${#custom_names[@]} + 2 ))" ]; then STRATEGY="${custom_names[$((strategy_choice - 3))]}"; else STRATEGY=strict; fi ;;
+  esac
+fi
+
+STRATEGY_NAME="$STRATEGY"
+if [ "$KILL" = 1 ]; then
+  if [ "$OS_TYPE" = linux ]; then STRATEGY_NAME=strict; STRATEGY_MODE=strict; else STRATEGY_NAME=services; STRATEGY_MODE=services; fi
+else
+case "$(lower "$STRATEGY")" in
+  auto) if [ "$OS_TYPE" = linux ]; then STRATEGY_MODE=strict; else STRATEGY_MODE=services; fi; STRATEGY_NAME="$STRATEGY_MODE" ;;
+  strict) STRATEGY_MODE=strict; STRATEGY_NAME=strict ;;
+  services) STRATEGY_MODE=services; STRATEGY_NAME=services ;;
+  *)
+    strategy_file="$STRATEGY_DIR/$STRATEGY.conf"
+    [ -r "$strategy_file" ] || { log "стратегия не найдена: $STRATEGY (см. --list-strategies)"; exit 2; }
+    while IFS='=' read -r key value; do
+      case "$key" in MODE) STRATEGY_MODE="$(lower "$value")" ;; WAN) [ -n "$WAN" ] || WAN="$value" ;; esac
+    done < "$strategy_file"
+    case "$STRATEGY_MODE" in strict|services) ;; *) log "некорректный MODE в $strategy_file"; exit 2 ;; esac
+    if [ "$STRATEGY_MODE" = services ]; then
+      GOV_DOMAINS=()
+      strategy_domains="$STRATEGY_DIR/$STRATEGY.domains"
+      if [ -r "$strategy_domains" ]; then
+        while IFS= read -r domain; do
+          domain="${domain%%#*}"; domain="${domain//[[:space:]]/}"
+          [[ "$domain" =~ ^([A-Za-z0-9-]+\.)+[A-Za-z]{2,}$ ]] && GOV_DOMAINS+=("$domain")
+        done < "$strategy_domains"
+      fi
+      [ "${#GOV_DOMAINS[@]}" -gt 0 ] || { log "в стратегии $STRATEGY нет допустимых доменов"; exit 2; }
+    fi
+    ;;
+esac
+fi
+if [ "$STRATEGY_MODE" = strict ] && [ "$OS_TYPE" != linux ]; then
+  log 'стратегия strict доступна только на Linux'; exit 2
+fi
+if [ -n "$STRATEGY_SCRIPT" ]; then STRATEGY_NAME="$(basename "$STRATEGY_SCRIPT")"; fi
+
+if [ "$DIAGNOSE" = 1 ]; then
+  printf 'Платформа: %s (%s)\n' "$DISTRO_NAME" "$OS_TYPE"
+  printf 'Стратегия: %s (%s)\n' "$STRATEGY_NAME" "$STRATEGY_MODE"
+  if [ "$OS_TYPE" = linux ]; then
+    printf 'VPN-интерфейсы: '
+    detect_vpn_devices
+    printf '%s\n' "${VPN_DEVICES[*]:-(не найдены по имени)}"
+    detect_zapret
+    printf 'Zapret/zapret2: %s' "${ZAPRET_DETECTED[*]:-(не обнаружен)}"
+    [ "$ZAPRET_ACTIVE" = 1 ] && printf ' (DESYNC_MARK=%s)\n' "$ZAPRET_MARK" || printf '\n'
+    if ip netns list | grep -qw "$NS"; then
+      printf 'Namespace %s: запущен\n' "$NS"
+      ip netns exec "$NS" ip route show
+    else
+      printf 'Namespace %s: не запущен\n' "$NS"
+    fi
+    printf 'Правила маршрутизации для %s:\n' "$SUBNET"
+    ip rule list | grep -F "$SUBNET" || printf '  нет правил\n'
+    printf 'Маршрут к 1.1.1.1 из изолированной подсети:\n'
+    ip route get 1.1.1.1 from "$NS_IP" 2>&1 || true
+    printf 'Firewall allowlist (%s):\n' "$FWD_CHAIN"
+    iptables -S "$FWD_CHAIN" 2>/dev/null || printf '  цепочка не установлена\n'
+  else
+    detect_all_networks_macos
+    for i in "${!NET_IF[@]}"; do printf '  %-10s %s\n' "${NET_IF[$i]}" "${NET_DESC[$i]}"; done
+    printf 'Активные маршруты к доменам: %s\n' "$MAC_STATE"
+    [ -r "$MAC_STATE" ] && cat "$MAC_STATE"
+  fi
+  exit 0
+fi
+
+if [ "$CHECK_SERVICES" = 1 ]; then
+  failed=0
+  for domain in "${GOV_DOMAINS[@]}"; do
+    if { [ "$OS_TYPE" = linux ] && getent ahostsv4 "$domain" >/dev/null 2>&1; } \
+      || { [ "$OS_TYPE" = macos ] && [ -n "$(resolve_ipv4s "$domain")" ]; }; then
+      printf '[OK] DNS %s\n' "$domain"
+    else
+      printf '[FAIL] DNS %s\n' "$domain"; failed=1
+    fi
+  done
+  exit "$failed"
+fi
+
+if [ "$RECENT_ONLY" = 1 ]; then
+  recent_file="$PROFILE_BASE/recent-urls"
+  if [ -r "$recent_file" ]; then tail -n 20 "$recent_file"; else printf 'История URL пока пуста.\n'; fi
+  exit 0
+fi
+
 if [ "$OS_TYPE" = "linux" ]; then
   require_linux_tools || exit 1
 fi
@@ -1046,6 +1455,11 @@ fi
 if [ "$(id -u)" -ne 0 ]; then
   echo "запускать через sudo: sudo $0" >&2
   exit 1
+fi
+
+if [[ ! "$PROFILE_NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  log 'имя профиля может содержать только латинские буквы, цифры, точку, подчёркивание и дефис'
+  exit 2
 fi
 
 if [ "$OS_TYPE" = "macos" ]; then
@@ -1058,16 +1472,12 @@ if [ "$OS_TYPE" = "macos" ]; then
   trap cleanup_macos EXIT INT TERM
   choose_wan_macos
   setup_macos
-
-  if [ "$EPHEMERAL" = 1 ]; then
-    PROFILE="$(mktemp -d /tmp/chrome-max.XXXXXXXX)"
-    chown "$NAME" "$PROFILE"
-  else
-    PROFILE="$PROFILE_BASE"
-  fi
+  if [ "$STATUS_ONLY" = 1 ]; then generate_status_page; start_status_refresh; fi
+  save_configuration
+  set_profile_path
 
   choose_browser || true
-  choose_apps
+  [ "$STATUS_ONLY" = 1 ] || choose_apps
 
   have_url=0
   for a in "${URLS[@]}" "${CHROME_ARGS[@]}"; do
@@ -1083,6 +1493,7 @@ if [ "$OS_TYPE" = "macos" ]; then
       log "вкладка не найдена, открываю https://web.max.ru/"
     fi
   fi
+  record_recent_urls
 
   # Запуск выбранных гос-приложений обычным способом (сеть для их доменов уже направлена через WAN).
   for i in "${LAUNCH_IDX[@]}"; do
@@ -1115,6 +1526,7 @@ if [ "$KILL" = 1 ]; then
     log "изолированный Chrome не запущен"
     exit 0
   fi
+  detect_zapret
   pids="$(ip netns pids "$NS" 2>/dev/null || true)"
   if [ -n "$pids" ]; then
     echo "$pids" | xargs -r kill 2>/dev/null || true
@@ -1131,13 +1543,14 @@ if [ "$KILL" = 1 ]; then
 fi
 
 exec 9>"$LOCK"
+flock -n 9 || { log 'уже запущен другой экземпляр; используй --diagnose или --kill'; exit 1; }
 trap cleanup EXIT INT TERM
 
 choose_wan
+save_configuration
 
 flock -x 9
 setup
-flock -u 9
 
 # Fail closed if policy routing does not resolve through the physical WAN.
 # This prevents accidental fallback into tun/wg/awg interfaces added by VPNs.
@@ -1151,20 +1564,21 @@ case "$ROUTE_CHECK" in
     ;;
 esac
 
-if [ "$EPHEMERAL" = 1 ]; then
-  PROFILE="$(mktemp -d /tmp/chrome-max.XXXXXXXX)"
-  chown "$NAME" "$PROFILE"
-else
-  PROFILE="$PROFILE_BASE"
-fi
+if [ "$STATUS_ONLY" = 1 ]; then generate_status_page; start_status_refresh; fi
+
+set_profile_path
 
 WD="$(uenv WAYLAND_DISPLAY)"; WD="${WD:-wayland-0}"
 XD="$(uenv DISPLAY)"; XD="${XD:-:0}"
 DB="$(uenv DBUS_SESSION_BUS_ADDRESS)"; DB="${DB:-unix:path=/run/user/$UID_/bus}"
 
 choose_browser || true
-choose_apps
-launch_apps
+if [ "$STATUS_ONLY" = 1 ]; then
+  LAUNCH_IDX=()
+else
+  choose_apps
+  launch_apps
+fi
 
 have_url=0
 for a in "${URLS[@]}" "${CHROME_ARGS[@]}"; do
@@ -1180,6 +1594,7 @@ if [ "$have_url" -eq 0 ] && [ -n "$TAB_PATTERN" ]; then
     log "вкладка не найдена, открываю https://web.max.ru/"
   fi
 fi
+record_recent_urls
 
 launched_browser=0
 if [ -n "$CHOSEN_EXEC" ]; then

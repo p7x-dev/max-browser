@@ -41,6 +41,21 @@
 
 .PARAMETER Remove
   Удалить ранее созданные правила firewall и маршруты и выйти.
+
+.PARAMETER Diagnose
+  Показать состояние физических/VPN-адаптеров, маршрутов и сохранённой изоляции.
+
+.PARAMETER Status
+  Показать отдельный экран состояния сетевых интерфейсов и VPN.
+
+.PARAMETER CheckServices
+  Проверить DNS-разрешение доменов из списка.
+
+.PARAMETER ProfileName
+  Имя постоянного профиля браузера внутри Chrome-Max\Profiles.
+
+.PARAMETER Strategy
+  Strict блокирует для выбранных приложений VPN-адаптеры; Services прокладывает host-routes к доменам из списка.
 #>
 param(
     [string]$Url = 'https://web.max.ru/',
@@ -49,9 +64,24 @@ param(
     [switch]$NoTui,
     [string[]]$Apps = @(),
     [string]$Network = '',
+    [string]$Strategy = '',
+    [string]$CreateStrategy = '',
+    [ValidateSet('Strict', 'Services')][string]$StrategyMode = 'Services',
+    [string[]]$Domain = @(),
+    [string]$StrategyScript = '',
+    [string[]]$StrategyCommand = @(),
+    [string]$DomainsFile = '',
+    [switch]$ListStrategies,
+    [string]$DeleteStrategy = '',
     [switch]$NoIsolate,
     [switch]$List,
-    [switch]$Remove
+    [switch]$Remove,
+    [switch]$Diagnose,
+    [switch]$Status,
+    [switch]$CheckServices,
+    [switch]$Recent,
+    [string]$ProfileName = 'default',
+    [switch]$SaveConfig
 )
 
 $ErrorActionPreference = 'Stop'
@@ -62,10 +92,41 @@ $script:GovDomains = @(
     'max.ru', 'web.max.ru', 'gosuslugi.ru', 'esia.gosuslugi.ru',
     'rustore.ru', 'myoffice.ru', 'myoffice.com', 'sferum.ru'
 )
+$script:DomainFile = if ($DomainsFile) { $DomainsFile } else { Join-Path $script:IsolationDir 'domains.txt' }
+if ($DomainsFile -and -not (Test-Path -LiteralPath $DomainsFile)) { throw "Файл доменов не найден: $DomainsFile" }
+if (Test-Path -LiteralPath $script:DomainFile) {
+    if ($DomainsFile) { $script:GovDomains = @() }
+    $script:GovDomains += @(Get-Content -LiteralPath $script:DomainFile | ForEach-Object { $_.Split('#')[0].Trim() } | Where-Object { $_ -match '^([A-Za-z0-9-]+\.)+[A-Za-z]{2,}$' })
+    $script:GovDomains = @($script:GovDomains | Sort-Object -Unique)
+}
 $script:GovKeywords = @(
     'max', 'госуслуг', 'gosuslug', 'rustore', 'мойофис', 'myoffice',
     'сферум', 'sferum', 'vk мессенджер', 'vk messenger'
 )
+$script:SettingsPath = Join-Path $script:IsolationDir 'settings.json'
+$script:RecentPath = Join-Path $script:IsolationDir 'recent-urls.txt'
+$script:StrategyDir = Join-Path $script:IsolationDir 'Strategies'
+
+if (Test-Path -LiteralPath $script:SettingsPath) {
+    try {
+        $settings = Get-Content -LiteralPath $script:SettingsPath -Raw | ConvertFrom-Json
+        if (-not $Network -and $settings.Network) { $Network = [string]$settings.Network }
+        if ($ProfileName -eq 'default' -and $settings.ProfileName) { $ProfileName = [string]$settings.ProfileName }
+        if (-not $Strategy -and $settings.Strategy) { $Strategy = [string]$settings.Strategy }
+        if (-not $StrategyScript -and $settings.StrategyScript) { $StrategyScript = [string]$settings.StrategyScript }
+        if ($StrategyCommand.Count -eq 0 -and $settings.StrategyCommand) { $StrategyCommand = @($settings.StrategyCommand) }
+        if (-not $DomainsFile -and $settings.DomainsFile) {
+            $script:DomainFile = [string]$settings.DomainsFile
+            $script:GovDomains = @()
+            if (Test-Path -LiteralPath $script:DomainFile) {
+                $script:GovDomains = @(Get-Content -LiteralPath $script:DomainFile | ForEach-Object { $_.Split('#')[0].Trim() } | Where-Object { $_ -match '^([A-Za-z0-9-]+\.)+[A-Za-z]{2,}$' })
+            }
+        }
+    } catch { Write-Warning "Не удалось прочитать настройки $($script:SettingsPath): $_" }
+}
+if (-not [System.IO.Path]::IsPathRooted($script:DomainFile)) { $script:DomainFile = [System.IO.Path]::GetFullPath($script:DomainFile) }
+if ($StrategyScript -and -not [System.IO.Path]::IsPathRooted($StrategyScript)) { $StrategyScript = [System.IO.Path]::GetFullPath($StrategyScript) }
+if (-not $Strategy) { $Strategy = 'Strict' }
 
 function Test-Admin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -204,10 +265,14 @@ function Find-GovApps {
 }
 
 function Get-VpnAdapters {
-    $pattern = 'vpn|wireguard|openvpn|\btap\b|wintun|amnezia|tailscale|zerotier|nordlynx|mullvad|ppp|ipsec|tunnel'
+    $pattern = 'vpn|wireguard|openvpn|\btun\w*|\btap\w*|\bwg\w*|wintun|amnezia|\bamn\w*|\bawg\w*|tailscale|zerotier|\bzt\w*|nordlynx|mullvad|ppp|ipsec|tunnel'
     return @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
         $_.InterfaceDescription -match $pattern -or $_.Name -match $pattern
     })
+}
+
+function Get-ZapretProcesses {
+    return @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '^(winws2?|nfqws2?|zapret)' })
 }
 
 function Get-PhysicalRoute {
@@ -378,11 +443,181 @@ function Disable-Isolation {
     Write-Host 'Изоляция удалена.'
 }
 
+function New-StatusPage {
+    param([array]$Networks, [array]$VpnAdapters, $PhysicalRoute)
+    $rows = foreach ($network in $Networks) {
+        $type = if (@($VpnAdapters | ForEach-Object { $_.ifIndex }) -contains $network.InterfaceIndex) { 'VPN' } else { 'Физический / другой' }
+        $status = if ($network.Usable) { 'готов' } else { 'недоступен' }
+        '<tr><td>{0}</td><td>{1}</td><td>{2}</td><td>{3}</td><td>{4}</td></tr>' -f `
+            [System.Net.WebUtility]::HtmlEncode([string]$network.Name),
+            [System.Net.WebUtility]::HtmlEncode($type),
+            [System.Net.WebUtility]::HtmlEncode([string]$network.IPAddress),
+            [System.Net.WebUtility]::HtmlEncode([string]$network.NextHop),
+            [System.Net.WebUtility]::HtmlEncode($status)
+    }
+    $routeText = 'Автодетект физического маршрута'
+    if ($PhysicalRoute) {
+        $adapter = Get-NetAdapter -InterfaceIndex $PhysicalRoute.InterfaceIndex -ErrorAction SilentlyContinue
+        $routeText = "Физический маршрут: $($adapter.Name) через $($PhysicalRoute.NextHop)"
+    }
+    $routeText = [System.Net.WebUtility]::HtmlEncode($routeText)
+    $zapret = @(Get-ZapretProcesses)
+    if ($zapret.Count) {
+        $zapretText = 'Обнаружены процессы: ' + (($zapret | ForEach-Object { $_.ProcessName }) -join ', ') + '. WinDivert фильтры zapret требуют исключить физический интерфейс в конфигурации zapret; лаунчер не меняет чужую конфигурацию.'
+    } else { $zapretText = 'Активные процессы zapret / zapret2 не обнаружены.' }
+    $zapretText = [System.Net.WebUtility]::HtmlEncode($zapretText)
+    $strategyText = [System.Net.WebUtility]::HtmlEncode("$script:StrategyName ($script:StrategyMode)")
+    $html = @"
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="15"><title>Состояние сети — Chrome Max</title>
+<style>body{font:16px system-ui,sans-serif;background:#101722;color:#e8eef5;margin:2rem}h1{font-size:1.6rem}.card{background:#1b2735;border:1px solid #334456;border-radius:12px;padding:1rem;margin:1rem 0}table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:.65rem;border-bottom:1px solid #334456}.vpn{color:#ffbd69}.ok{color:#8ee0ad}</style></head><body>
+<h1>Состояние сети</h1><p>Chrome Max · обновление каждые 15 секунд · Windows</p><section class="card"><table><thead><tr><th>Интерфейс</th><th>Тип</th><th>IPv4</th><th>Шлюз</th><th>Состояние</th></tr></thead><tbody>
+$($rows -join "`n")
+</tbody></table></section><section class="card"><h2>Маршрутизация Chrome Max</h2><p class="ok">$routeText</p><p>Стратегия: $strategyText. Подходящие VPN-интерфейсы отмечены в таблице: tun, tap, wg, awg, amn, Wintun и другие.</p></section><section class="card"><h2>Zapret / zapret2</h2><p>$zapretText</p></section></body></html>
+"@
+    New-Item -ItemType Directory -Force -Path $script:IsolationDir | Out-Null
+    $path = Join-Path $script:IsolationDir 'status.html'
+    Set-Content -LiteralPath $path -Value $html -Encoding UTF8
+    return $path
+}
+
 # ----- main -------------------------------------------------------------------
+
+if ($ProfileName -notmatch '^[A-Za-z0-9._-]+$') { throw 'ProfileName допускает только латиницу, цифры, точку, подчёркивание и дефис.' }
+
+if ($ListStrategies) {
+    Write-Host 'Встроенные стратегии: Strict, Services'
+    if (Test-Path -LiteralPath $script:StrategyDir) {
+        Get-ChildItem -LiteralPath $script:StrategyDir -Filter '*.conf' -File | ForEach-Object { Write-Host "Пользовательская: $($_.BaseName)" }
+    }
+    return
+}
+
+if ($DeleteStrategy) {
+    if ($DeleteStrategy -notmatch '^[A-Za-z0-9._-]+$' -or $DeleteStrategy -in @('Strict', 'Services')) { throw 'Укажи имя пользовательской стратегии.' }
+    Remove-Item -LiteralPath (Join-Path $script:StrategyDir "$DeleteStrategy.conf") -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $script:StrategyDir "$DeleteStrategy.domains") -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $script:SettingsPath) {
+        try {
+            $saved = Get-Content -LiteralPath $script:SettingsPath -Raw | ConvertFrom-Json
+            if ($saved.Strategy -eq $DeleteStrategy) {
+                $saved.Strategy = 'Strict'
+                $saved | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $script:SettingsPath -Encoding UTF8
+            }
+        } catch { Write-Warning "Не удалось обновить настройки стратегии: $_" }
+    }
+    Write-Host "Удалена стратегия $DeleteStrategy (если она существовала)."
+    return
+}
+
+if ($CreateStrategy) {
+    if ($CreateStrategy -notmatch '^[A-Za-z0-9._-]+$' -or $CreateStrategy -in @('Strict', 'Services')) { throw 'Укажи уникальное имя стратегии латиницей; Strict и Services зарезервированы.' }
+    $validDomains = @($Domain | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^([A-Za-z0-9-]+\.)+[A-Za-z]{2,}$' } | Sort-Object -Unique)
+    if (@($Domain).Count -ne $validDomains.Count) { throw 'В списке есть недопустимый домен.' }
+    if ($StrategyMode -eq 'Services' -and $validDomains.Count -eq 0) { throw 'Для Services-стратегии укажи хотя бы один -Domain.' }
+    New-Item -ItemType Directory -Force -Path $script:StrategyDir | Out-Null
+    "MODE=$StrategyMode`nWAN=$Network" | Set-Content -LiteralPath (Join-Path $script:StrategyDir "$CreateStrategy.conf") -Encoding UTF8
+    $validDomains | Set-Content -LiteralPath (Join-Path $script:StrategyDir "$CreateStrategy.domains") -Encoding UTF8
+    Write-Host "Создана стратегия $CreateStrategy ($StrategyMode)."
+    return
+}
 
 if ($Remove) {
     if (-not (Test-Admin)) { throw 'Для удаления изоляции нужны права администратора.' }
     Disable-Isolation
+    return
+}
+
+if ($StrategyScript -or $StrategyCommand.Count -gt 0) {
+    if (-not (Test-Path -LiteralPath $script:DomainFile)) { throw 'Для strategy script укажи существующий -DomainsFile.' }
+    $script:StrategyName = if ($StrategyScript) { Split-Path -Leaf $StrategyScript } else { $StrategyCommand[0] }
+    $env:MAXBROWSER_PLATFORM = 'Windows'
+    $env:MAXBROWSER_DOMAINS_FILE = $script:DomainFile
+    $env:MAXBROWSER_WAN = $Network
+    if ($StrategyCommand.Count -gt 0) {
+        $commandArgs = @($StrategyCommand | Select-Object -Skip 1) + @($script:DomainFile)
+        $strategyOutput = & $StrategyCommand[0] @commandArgs
+    } else {
+        $strategyOutput = & $StrategyScript $script:DomainFile
+    }
+    $modeSeen = $false
+    foreach ($line in $strategyOutput) {
+        if ($line -match '^MODE=(Strict|Services)$') { $script:StrategyMode = $Matches[1]; $modeSeen = $true }
+        elseif ($line -match '^WAN=([A-Za-z0-9 _.-]+)$' -and -not $Network) { $Network = $Matches[1] }
+        elseif ($line -match '^DOMAIN=(.+)$') {
+            $domainValue = $Matches[1].Trim()
+            if ($domainValue -notmatch '^([A-Za-z0-9-]+\.)+[A-Za-z]{2,}$') { throw "Strategy script вернул недопустимый домен: $domainValue" }
+            $script:GovDomains += $domainValue
+        }
+    }
+    if (-not $modeSeen) { throw 'Strategy script обязан вывести MODE=Strict или MODE=Services.' }
+    $script:GovDomains = @($script:GovDomains | Sort-Object -Unique)
+    if ($script:StrategyMode -eq 'Services' -and $script:GovDomains.Count -eq 0) { throw 'Для Services strategy нужны домены в -DomainsFile или DOMAIN= в выводе.' }
+}
+
+if ($Strategy -ieq 'Strict') { $Strategy = 'Strict' }
+elseif ($Strategy -ieq 'Services') { $Strategy = 'Services' }
+if (-not ($StrategyScript -or $StrategyCommand.Count -gt 0)) {
+  $script:StrategyName = $Strategy
+  $script:StrategyMode = $Strategy
+}
+if (-not ($StrategyScript -or $StrategyCommand.Count -gt 0) -and $Strategy -notin @('Strict', 'Services')) {
+    if ($Strategy -notmatch '^[A-Za-z0-9._-]+$') { throw 'Недопустимое имя стратегии.' }
+    $strategyFile = Join-Path $script:StrategyDir "$Strategy.conf"
+    if (-not (Test-Path -LiteralPath $strategyFile)) { throw "Стратегия '$Strategy' не найдена. Используй -ListStrategies." }
+    $custom = @{}
+    foreach ($line in (Get-Content -LiteralPath $strategyFile)) {
+        $parts = $line -split '=', 2
+        if ($parts.Count -eq 2) { $custom[$parts[0].Trim()] = $parts[1].Trim() }
+    }
+    switch ([string]$custom.MODE.ToLowerInvariant()) {
+        'strict' { $script:StrategyMode = 'Strict' }
+        'services' { $script:StrategyMode = 'Services' }
+        default { throw "Некорректный MODE в $strategyFile." }
+    }
+    if (-not $Network -and $custom.WAN) { $Network = $custom.WAN }
+    if ($script:StrategyMode -eq 'Services') {
+        $strategyDomains = Join-Path $script:StrategyDir "$Strategy.domains"
+        $script:GovDomains = @()
+        if (Test-Path -LiteralPath $strategyDomains) {
+            $script:GovDomains = @(Get-Content -LiteralPath $strategyDomains | ForEach-Object { $_.Split('#')[0].Trim() } | Where-Object { $_ -match '^([A-Za-z0-9-]+\.)+[A-Za-z]{2,}$' })
+        }
+        if ($script:GovDomains.Count -eq 0) { throw "У стратегии '$Strategy' нет допустимых доменов." }
+    }
+}
+
+if ($Recent) {
+    if (Test-Path -LiteralPath $script:RecentPath) { Get-Content -LiteralPath $script:RecentPath -Tail 20 }
+    else { Write-Host 'История URL пока пуста.' }
+    return
+}
+
+
+if ($CheckServices) {
+    $failed = $false
+    foreach ($domain in $script:GovDomains) {
+        try {
+            $ips = [System.Net.Dns]::GetHostAddresses($domain) | Where-Object { $_.AddressFamily -eq 'InterNetwork' }
+            if ($ips) { Write-Host "[OK] DNS $domain -> $($ips[0].IPAddressToString)" }
+            else { Write-Host "[FAIL] DNS $domain"; $failed = $true }
+        } catch { Write-Host "[FAIL] DNS $domain"; $failed = $true }
+    }
+    if ($failed) { exit 1 }
+    return
+}
+
+if ($Diagnose) {
+    Write-Host 'VPN-адаптеры:'
+    $vpns = @(Get-VpnAdapters)
+    if ($vpns.Count) { $vpns | ForEach-Object { Write-Host "  $($_.Name) [$($_.InterfaceDescription)]" } }
+    else { Write-Host '  не найдены' }
+    Write-Host 'Маршруты по умолчанию:'
+    Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
+        ForEach-Object { $a = Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue; Write-Host "  $($a.Name): via $($_.NextHop), metric $($_.RouteMetric)" }
+    if (Test-Path -LiteralPath $script:IsolationState) { Write-Host "Состояние изоляции: $($script:IsolationState)" }
+    else { Write-Host 'Сохранённые правила изоляции не найдены.' }
+    $zapret = @(Get-ZapretProcesses)
+    if ($zapret.Count) { Write-Warning ("Обнаружен zapret/winws: " + (($zapret | ForEach-Object { $_.ProcessName }) -join ', ') + '. Для bypass требуется исключить физический интерфейс в WinDivert filter zapret.') }
+    else { Write-Host 'zapret / zapret2: процессы не обнаружены.' }
     return
 }
 
@@ -412,6 +647,9 @@ if ($List) {
     return
 }
 
+$script:LaunchMutex = [System.Threading.Mutex]::new($false, 'Local\ChromeMaxLaunch')
+if (-not $script:LaunchMutex.WaitOne(0)) { throw 'Другой экземпляр max-browser уже выполняет настройку изоляции.' }
+
 if ($browsers.Count -eq 0) {
     throw 'Браузеры (Chrome/Edge/Brave/Chromium/Vivaldi/Opera/Yandex/Firefox/LibreWolf/Waterfox) не найдены.'
 }
@@ -431,6 +669,10 @@ if ($NoTui) {
     $selectedApps = @(Select-Apps -Apps $govApps)
 }
 
+if ($script:StrategyMode -eq 'Strict' -and -not $NoIsolate -and @($selectedApps | Where-Object { $_.Path -eq $chosenBrowser.Path }).Count -eq 0) {
+    $selectedApps = @($selectedApps) + @([pscustomobject]@{ Name = $chosenBrowser.Name; Path = $chosenBrowser.Path })
+}
+
 $chosenNetwork = $null
 if ($NoTui) {
     if ($Network) {
@@ -446,6 +688,21 @@ if ($NoTui) {
     $chosenNetwork = Select-Network -Networks $networks
 }
 
+if ($Status) {
+    $vpnAdapters = @(Get-VpnAdapters)
+    if ($chosenNetwork) {
+        $statusRoute = [pscustomobject]@{ InterfaceIndex = $chosenNetwork.InterfaceIndex; NextHop = $chosenNetwork.NextHop }
+    } else { $statusRoute = Get-PhysicalRoute }
+    $statusPath = New-StatusPage -Networks $networks -VpnAdapters $vpnAdapters -PhysicalRoute $statusRoute
+    $Url = ([System.Uri]$statusPath).AbsoluteUri
+    if ($script:StrategyMode -eq 'Strict' -and @($selectedApps | Where-Object { $_.Path -eq $chosenBrowser.Path }).Count -eq 0) {
+        $selectedApps = @($selectedApps) + @([pscustomobject]@{ Name = $chosenBrowser.Name; Path = $chosenBrowser.Path })
+    }
+    $NoIsolate = $false
+    if (-not (Test-Admin)) { throw 'Для status-страницы в изолированном Chrome запусти PowerShell от имени администратора.' }
+    Write-Host "Страница статуса: $statusPath"
+}
+
 Write-Host "Браузер: $($chosenBrowser.Name) [$($chosenBrowser.Engine)]"
 if ($chosenNetwork) {
     Write-Host "Сеть: $($chosenNetwork.Name) — $($chosenNetwork.Description)"
@@ -455,10 +712,27 @@ if ($chosenNetwork) {
 
 if ($Ephemeral) {
     $Profile = Join-Path $env:TEMP ("chrome-max-" + [guid]::NewGuid().ToString('N'))
+} elseif ($Profile -eq "$env:LOCALAPPDATA\Chrome-Max\Profile") {
+    $Profile = Join-Path (Join-Path $script:IsolationDir 'Profiles') $ProfileName
 }
 New-Item -ItemType Directory -Force -Path $Profile | Out-Null
 
-if (-not $NoIsolate -and $selectedApps.Count -gt 0) {
+if ($SaveConfig) {
+    New-Item -ItemType Directory -Force -Path $script:IsolationDir | Out-Null
+    $savedNetwork = ''
+    if ($chosenNetwork) { $savedNetwork = $chosenNetwork.Name }
+    [pscustomobject]@{ Network = $savedNetwork; ProfileName = $ProfileName; Strategy = $script:StrategyName; StrategyScript = $StrategyScript; StrategyCommand = @($StrategyCommand); DomainsFile = $script:DomainFile } |
+        ConvertTo-Json | Set-Content -LiteralPath $script:SettingsPath -Encoding UTF8
+    Write-Host "Настройки сохранены: $($script:SettingsPath)"
+}
+
+if ($Url -match '^https?://') {
+    New-Item -ItemType Directory -Force -Path $script:IsolationDir | Out-Null
+    @((Get-Content -LiteralPath $script:RecentPath -ErrorAction SilentlyContinue), $Url) |
+        Where-Object { $_ } | Select-Object -Last 100 | Set-Content -LiteralPath $script:RecentPath -Encoding UTF8
+}
+
+if (-not $NoIsolate -and ($selectedApps.Count -gt 0 -or $script:StrategyMode -eq 'Services')) {
     if (-not (Test-Admin)) {
         Write-Warning 'Для изоляции нужны права администратора. Запусти PowerShell от имени администратора. Изоляция пропущена.'
     } else {
@@ -484,10 +758,24 @@ if (-not $NoIsolate -and $selectedApps.Count -gt 0) {
         }
     }
 }
+if ($script:LaunchMutex) {
+    $script:LaunchMutex.ReleaseMutex()
+    $script:LaunchMutex.Dispose()
+}
 
 switch ($chosenBrowser.Engine) {
     'firefox'  { $argLine = "-profile `"$Profile`" -new-window `"$Url`"" }
     'chromium' { $argLine = "--user-data-dir=`"$Profile`" --new-window `"$Url`"" }
     default    { $argLine = "`"$Url`"" }
 }
-Start-Process -FilePath $chosenBrowser.Path -ArgumentList $argLine
+$browserProcess = Start-Process -FilePath $chosenBrowser.Path -ArgumentList $argLine -PassThru
+if ($Status) {
+    while (-not $browserProcess.HasExited) {
+        Start-Sleep -Seconds 15
+        $networks = @(Find-AllNetworks)
+        $vpnAdapters = @(Get-VpnAdapters)
+        $statusRoute = if ($chosenNetwork) { Get-PhysicalRoute -InterfaceIndex $chosenNetwork.InterfaceIndex } else { Get-PhysicalRoute }
+        New-StatusPage -Networks $networks -VpnAdapters $vpnAdapters -PhysicalRoute $statusRoute | Out-Null
+        $browserProcess.Refresh()
+    }
+}
